@@ -22,34 +22,37 @@ internal sealed unsafe class VkSessionBuffers : IDisposable
     {
         if (arena > ArenaBytes)
         {
-            Arena?.Free();
-            ArenaBytes = Math.Max(arena, ArenaBytes + ArenaBytes / 2);
-            Arena = _dev.NewStorageBuffer(ArenaBytes, hostVisible: false, purpose: "arena");
+            ulong size = Math.Max(arena, ArenaBytes + ArenaBytes / 2);
+            VkBuffer? previous = Arena;
+            Arena = null;
+            ArenaBytes = 0;
             Generation++;
+            previous?.Free();
+            Arena = _dev.NewStorageBuffer(size, hostVisible: false, purpose: "arena");
+            ArenaBytes = size;
         }
         if (inBytes > InBytes)
         {
-            if (StageIn is not null) { StageIn.Unmap(); StageIn.Free(); }
-            InBytes = Math.Max(inBytes, InBytes + InBytes / 2);
-            StageIn = _dev.NewStorageBuffer(InBytes, hostVisible: true, preferHost: Env.Flag("VK_STAGE_WC") == "0", purpose: "stage-input");
-            InMap = (float*)StageIn.Map();
             Generation++;
+            VkBuffer.ReplaceMapped(ref StageIn, ref InBytes, ref InMap, inBytes,
+                size => _dev.NewStorageBuffer(size, hostVisible: true, preferHost: Env.Flag("VK_STAGE_WC") == "0", purpose: "stage-input"));
         }
         if (outBytes > OutBytes)
         {
-            if (StageOut is not null) { StageOut.Unmap(); StageOut.Free(); }
-            OutBytes = Math.Max(outBytes, OutBytes + OutBytes / 2);
-            StageOut = _dev.NewStorageBuffer(OutBytes, hostVisible: true, preferHost: true, purpose: "stage-output");
-            OutMap = (float*)StageOut.Map();
             Generation++;
+            VkBuffer.ReplaceMapped(ref StageOut, ref OutBytes, ref OutMap, outBytes,
+                size => _dev.NewStorageBuffer(size, hostVisible: true, preferHost: true, purpose: "stage-output"));
         }
     }
 
     public void Dispose()
     {
+        Generation++;
         Arena?.Free();
-        if (StageIn is not null) { StageIn.Unmap(); StageIn.Free(); }
-        if (StageOut is not null) { StageOut.Unmap(); StageOut.Free(); }
+        StageIn?.Free();
+        StageOut?.Free();
+        ArenaBytes = InBytes = OutBytes = 0;
+        InMap = OutMap = null;
         Arena = StageIn = StageOut = null;
     }
 }

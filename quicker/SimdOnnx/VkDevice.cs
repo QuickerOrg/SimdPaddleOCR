@@ -136,7 +136,20 @@ internal unsafe sealed class VkDevice : IDisposable
             throw new ArgumentException("Unsupported SIMD_OCR_EXPERIMENT_VK_MEMORY_POLICY.");
         Vk.RegisterResolver();
         var d = new VkDevice();
+        try
+        {
+            Initialize(d, deviceIndex);
+            return d;
+        }
+        catch
+        {
+            d.Dispose();
+            throw;
+        }
+    }
 
+    private static void Initialize(VkDevice d, uint deviceIndex)
+    {
         Vk.VkApplicationInfo app = new()
         {
             SType = VkConst.StApplicationInfo,
@@ -441,7 +454,6 @@ internal unsafe sealed class VkDevice : IDisposable
             for (int i = 0; i < (int)d.MemProps.MemoryTypeCount; i++)
                 Console.Error.WriteLine($"[vk] type{i}: heap{d.MemProps.TypeAt(i).HeapIndex} flags={d.MemProps.TypeAt(i).PropertyFlags:x}");
         }
-        return d;
     }
 
     private bool _fullSubgroups;
@@ -609,7 +621,10 @@ internal unsafe sealed class VkDevice : IDisposable
             }
         }
         if (memType == uint.MaxValue)
+        {
+            b.Free();
             throw new PlatformNotSupportedException($"Vulkan: no suitable memory type for {bytes}-byte buffer (hostVisible={hostVisible})");
+        }
 
         Vk.VkMemoryAllocateInfo mai = new()
         {
@@ -649,7 +664,12 @@ internal unsafe sealed class VkDevice : IDisposable
         }
         b.AllocSize = req.Size;
         TrackAlloc((long)req.Size);
-        Vk.Check(Vk.vkBindBufferMemory(Device, b.Buffer, b.Memory, 0), "vkBindBufferMemory");
+        VkResult binding = Vk.vkBindBufferMemory(Device, b.Buffer, b.Memory, 0);
+        if (binding != VkResult.Success)
+        {
+            b.Free();
+            Vk.Check(binding, "vkBindBufferMemory");
+        }
         b.Flags = MemProps.TypeAt((int)memType).PropertyFlags;
         if (TraceMemory)
             Console.Error.WriteLine($"[vk-memory-policy] purpose={purpose} policy={MemoryPolicy} bytes={req.Size} type={memType} heap={MemProps.TypeAt((int)memType).HeapIndex} flags=0x{b.Flags:x} hostRequested={hostVisible} preferHost={preferHost}");
@@ -976,15 +996,48 @@ internal unsafe sealed class VkBuffer
     public ulong Size, AllocSize;
     public uint Flags;
 
+    private bool _mapped;
+
     public bool HostCoherent => (Flags & VkConst.MemHostCoherent) != 0;
 
     public void* Map()
     {
         void* p;
         Vk.Check(Vk.vkMapMemory(Dev, Memory, 0, Size, 0, &p), "vkMapMemory");
+        _mapped = true;
         return p;
     }
-    public void Unmap() => Vk.vkUnmapMemory(Dev, Memory);
+
+    public void Unmap()
+    {
+        if (!_mapped) return;
+        _mapped = false;
+        Vk.vkUnmapMemory(Dev, Memory);
+    }
+
+    internal static void ReplaceMapped(ref VkBuffer? buffer, ref ulong capacity, ref float* mapping,
+        ulong required, Func<ulong, VkBuffer> allocate)
+    {
+        ulong size = Math.Max(required, capacity + capacity / 2);
+        VkBuffer? previous = buffer;
+        buffer = null;
+        capacity = 0;
+        mapping = null;
+        previous?.Free();
+
+        VkBuffer next = allocate(size);
+        try
+        {
+            mapping = (float*)next.Map();
+        }
+        catch
+        {
+            next.Free();
+            throw;
+        }
+        buffer = next;
+        capacity = size;
+    }
 
     public void Flush(ulong offset, ulong size)
     {
@@ -1001,7 +1054,8 @@ internal unsafe sealed class VkBuffer
 
     public void Free()
     {
-        if (Buffer != IntPtr.Zero) { Vk.vkDestroyBuffer(Dev, Buffer, null); Buffer = IntPtr.Zero; }
+        Unmap();
+        if (Buffer != IntPtr.Zero)
         if (Memory != IntPtr.Zero)
         {
             Vk.vkFreeMemory(Dev, Memory, null); Memory = IntPtr.Zero;

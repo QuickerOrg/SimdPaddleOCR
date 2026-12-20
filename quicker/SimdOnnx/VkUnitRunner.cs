@@ -122,24 +122,20 @@ internal sealed unsafe class VkUnitRunner : IDisposable
         // grow-only (nothing is in flight here); 1.5x slack keeps varying runs from regrowing often
         if (arena > _arenaBytes)
         {
-            _arena?.Free();
-            _arenaBytes = Math.Max(arena, _arenaBytes + _arenaBytes / 2);
-            _arena = _dev.NewStorageBuffer(_arenaBytes, hostVisible: false, purpose: "arena");
+            ulong size = Math.Max(arena, _arenaBytes + _arenaBytes / 2);
+            VkBuffer? previous = _arena;
+            _arena = null;
+            _arenaBytes = 0;
+            previous?.Free();
+            _arena = _dev.NewStorageBuffer(size, hostVisible: false, purpose: "arena");
+            _arenaBytes = size;
         }
         if (inB > _inBytes)
-        {
-            if (_stIn is not null) { _stIn.Unmap(); _stIn.Free(); }
-            _inBytes = Math.Max(inB, _inBytes + _inBytes / 2);
-            _stIn = _dev.NewStorageBuffer(_inBytes, hostVisible: true, preferHost: Env.Flag("VK_STAGE_WC") == "0", purpose: "stage-input");
-            _inMap = (float*)_stIn.Map();
-        }
+            VkBuffer.ReplaceMapped(ref _stIn, ref _inBytes, ref _inMap, inB,
+                size => _dev.NewStorageBuffer(size, hostVisible: true, preferHost: Env.Flag("VK_STAGE_WC") == "0", purpose: "stage-input"));
         if (outB > _outBytes)
-        {
-            if (_stOut is not null) { _stOut.Unmap(); _stOut.Free(); }
-            _outBytes = Math.Max(outB, _outBytes + _outBytes / 2);
-            _stOut = _dev.NewStorageBuffer(_outBytes, hostVisible: true, preferHost: true, purpose: "stage-output");
-            _outMap = (float*)_stOut.Map();
-        }
+            VkBuffer.ReplaceMapped(ref _stOut, ref _outBytes, ref _outMap, outB,
+                size => _dev.NewStorageBuffer(size, hostVisible: true, preferHost: true, purpose: "stage-output"));
         _laidOut = true;
     }
 
@@ -185,8 +181,10 @@ internal sealed unsafe class VkUnitRunner : IDisposable
         if (need > _descCap || _descPool == IntPtr.Zero)
         {
             if (_descPool != IntPtr.Zero) Vk.vkDestroyDescriptorPool(_dev.Device, _descPool, null);
-            _descCap = Math.Max(need, _descCap + _descCap / 2);
-            _descPool = _dev.NewDescriptorPool(_descCap);
+            _descPool = IntPtr.Zero;
+            uint size = Math.Max(need, _descCap + _descCap / 2);
+            _descPool = _dev.NewDescriptorPool(size);
+            _descCap = size;
         }
         else Vk.vkResetDescriptorPool(_dev.Device, _descPool, 0);
     }
@@ -331,7 +329,7 @@ internal sealed unsafe class VkUnitRunner : IDisposable
         _dev.DestroyCommandPool(_pool);
         if (_descPool != IntPtr.Zero) Vk.vkDestroyDescriptorPool(_dev.Device, _descPool, null);
         _arena?.Free();
-        if (_stIn is not null) { _stIn.Unmap(); _stIn.Free(); }
-        if (_stOut is not null) { _stOut.Unmap(); _stOut.Free(); }
+        _stIn?.Free();
+        _stOut?.Free();
     }
 }
