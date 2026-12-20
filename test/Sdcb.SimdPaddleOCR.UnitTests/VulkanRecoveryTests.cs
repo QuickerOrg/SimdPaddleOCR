@@ -9,6 +9,26 @@ namespace Sdcb.SimdPaddleOCR.UnitTests;
 public class VulkanRecoveryTests
 {
     [Fact]
+    public unsafe void FreeReleasesBothHandlesAndCanBeRepeated()
+    {
+        VkBackend backend;
+        try { backend = VkBackend.Default; }
+        catch (Exception e) { Assert.Skip($"No Vulkan device: {e.Message}"); return; }
+        var b = backend.Dev.NewStorageBuffer(4096, hostVisible: true);
+        try
+        {
+            Assert.NotEqual(IntPtr.Zero, b.Buffer);
+            Assert.NotEqual(IntPtr.Zero, b.Memory);
+            b.Map();
+        }
+        finally { b.Free(); }
+        Assert.Equal(IntPtr.Zero, b.Buffer);
+        Assert.Equal(IntPtr.Zero, b.Memory);
+        Assert.Equal(0UL, b.AllocSize);
+        b.Free();
+    }
+
+    [Fact]
     public unsafe void FailedStagingGrowthClearsOwnershipBeforeAllocation()
     {
         // This test owns no native Vulkan objects.

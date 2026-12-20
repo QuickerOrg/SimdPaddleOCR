@@ -144,7 +144,7 @@ internal static class RealLogitsExperiment
         using var model = Model.Load(modelStream);
         var backend = VkBackend.Default;
         if (backend.DeviceName != "NVIDIA GeForce RTX 4080") throw new InvalidOperationException("Unexpected GPU.");
-        var options = OcrCompiled.Options with { Vec4Eltwise = true };
+        var options = OcrCompiled.DefaultOptions with { Vec4Eltwise = true };
         var tail = ModelHeads.FindSoftmaxHead(model.Onnx, [1,3,48,320], options)!;
         var p = tail.Projection!; var projection = new CtcProjection(p.Weights, p.Bias, p.Inner, p.Columns);
         // 使用库实际解析后的字典，不自行解释BOM/空行。

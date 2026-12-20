@@ -76,10 +76,19 @@ internal sealed unsafe class VkInferenceSession : IDisposable
     private readonly VkSessionBuffers? _shared;   // borrowed buffers (not owned / not freed)
     private readonly int _sharedGen;
     private readonly IntPtr _cmd, _fence;
+    // private command pool: every command buffer of the session (and of its loops) is recorded on the
+    // session's thread, so it must not share the device-level pool other threads record into
+    private readonly IntPtr _pool;
+    private List<(IntPtr Cmd, VkLoopExec? Loop)>? _steps;   // plans with loops: dispatch segments around the loops
+    internal IntPtr Fence => _fence;
+    internal VkDevice Device => _dev;
+    internal ExecPlan ThePlan => _plan;
+    internal VkGraphModel Graph => _graph;
     private readonly IntPtr[] _descSets;  // per-dispatch sets when !PushDescriptors
     private readonly ulong _inOff, _outOff;
     private readonly int _inFloats, _outFloats;
     private readonly long[] _inSub;       // each input's element offset into the staged region
+    private readonly long[] _outSub;      // each output's element offset into the staged output region
     private readonly int _es;             // bytes per stored element (2 = fp16 storage)
     internal bool F16 => _es == 2;
 
@@ -94,9 +103,11 @@ internal sealed unsafe class VkInferenceSession : IDisposable
         // every graph input is staged as one region (inputs are planned back to back)
         (long inFirst, long inCount, _inSub) = plan.InputRegion();
         _inFloats = checked((int)inCount);
-        _outFloats = checked((int)plan.Values[plan.OutputValue].ElementCount);
+        // every graph output is copied back as one region (several outputs are planned back to back)
+        (long outFirst, long outCount, _outSub) = plan.OutputRegion();
+        _outFloats = checked((int)outCount);
         _inOff = (ulong)inFirst * (ulong)_es;
-        _outOff = (ulong)plan.BufOffset[plan.Values[plan.OutputValue].Buf] * (ulong)_es;
+        _outOff = (ulong)outFirst * (ulong)_es;
         if (shared is not null)
         {
             shared.Ensure(graph.ArenaBytes + 64, StageInBytes, StageOutBytes, _inFloats, _outFloats);
@@ -117,9 +128,12 @@ internal sealed unsafe class VkInferenceSession : IDisposable
             _stageOutMap = (float*)_stageOut.Map();
         }
         _fence = dev.NewFence();
+        _pool = dev.NewCommandPool();
 
-        // command pool / descriptor pool are externally synchronized (sessions are built concurrently)
-        Monitor.Enter(dev.Sync);
+        // the device-level descriptor pool (no push descriptors) is externally synchronized: sessions are
+        // built concurrently; with push descriptors recording only touches the session's own pool
+        bool locked = !dev.PushDescriptors;
+        if (locked) Monitor.Enter(dev.Sync);
         try
         {
         if (!dev.PushDescriptors)
@@ -139,10 +153,19 @@ internal sealed unsafe class VkInferenceSession : IDisposable
         }
         else _descSets = [];
 
-        _cmd = dev.NewCommandBuffer();
-        Record();
+        _cmd = plan.Nodes.Any(n => n.Op == ExecOp.Loop) ? IntPtr.Zero : NewCommandBuffer();
+        if (_cmd == IntPtr.Zero) RecordSegments();
+        else Record();
         }
-        finally { Monitor.Exit(dev.Sync); }
+        finally { if (locked) Monitor.Exit(dev.Sync); }
+    }
+
+    /// <summary>A primary command buffer from the session's own pool (record it on the session's thread).</summary>
+    internal IntPtr NewCommandBuffer() => _dev.AllocateCommandBuffer(_pool);
+
+    private void FreeCommandBuffer(IntPtr cmd)
+    {
+        if (cmd != IntPtr.Zero) Vk.vkFreeCommandBuffers(_dev.Device, _pool, 1, &cmd);
     }
 
     internal VkBuffer ResolveBuf(VkBind b) => Resolve(b).buf;
@@ -173,7 +196,26 @@ internal sealed unsafe class VkInferenceSession : IDisposable
     /// <summary>Logical shape of graph input <paramref name="index"/>.</summary>
     public int[] GetInputShape(int index) => _plan.Values[_plan.Inputs[index]].Shape;
     /// <summary>The output tensor after <see cref="Run"/> (the mapped staging buffer; valid until the next run).</summary>
-    public ReadOnlySpan<float> Output => new(_stageOutMap, _outFloats);
+    public ReadOnlySpan<float> Output => GetOutput(0);
+    /// <summary>Number of graph outputs.</summary>
+    public int OutputCount => _outSub.Length;
+    /// <summary>Graph output <paramref name="index"/> (graph order) after <see cref="Run"/>, in the mapped staging
+    /// buffer; valid until the next run.</summary>
+    public ReadOnlySpan<float> GetOutput(int index)
+    {
+        Span<float> s = new(_stageOutMap + _outSub[index], checked((int)_plan.Values[_plan.Outputs[index]].ElementCount));
+        if (_plan.OutputDyn is null || _steps is null) return s;
+        long n = 1;
+        foreach (int d in GetOutputShape(index)) n *= d;
+        return s[..checked((int)n)];
+    }
+    /// <summary>Logical shape of graph output <paramref name="index"/> (a loop may decide its extent).</summary>
+    public int[] GetOutputShape(int index) =>
+        _plan.OutputDyn is not null && _loopState() is { } st ? st.OutputShape(_plan, index) : _plan.Values[_plan.Outputs[index]].Shape;
+
+    private Engine.LoopRunState? _loopState() => _steps?.FirstOrDefault(x => x.Loop is not null).Loop?.State;
+    /// <summary>Name of graph output <paramref name="index"/>.</summary>
+    public string GetOutputName(int index) => _plan.OutputName(index);
 
     /// <summary>False once the borrowed buffers were regrown by another session (re-create this one).</summary>
     internal bool BuffersCurrent => _shared is null || _shared.Generation == _sharedGen;
@@ -282,44 +324,113 @@ internal sealed unsafe class VkInferenceSession : IDisposable
         }
     }
 
+    /// <summary>Plans with loops: the outer graph is recorded as segments around the loop nodes (the loops run
+    /// between the segments, <see cref="VkLoopExec"/>).</summary>
+    private void RecordSegments()
+    {
+        _steps = [];
+        int[] loopNodes = _plan.Nodes.Select((n, i) => (n, i)).Where(x => x.n.Op == ExecOp.Loop).Select(x => x.i).ToArray();
+        int from = 0;
+        foreach (int li in loopNodes)
+        {
+            IntPtr cmd = RecordRange(from, _graph.NodeRanges[li].start, first: from == 0, last: false);
+            _steps.Add((cmd, null));
+            var exec = new VkLoopExec(this, _plan.Nodes[li]);
+            _steps.Add((IntPtr.Zero, exec));
+            from = _graph.NodeRanges[li].start + _graph.NodeRanges[li].count;
+        }
+        _steps.Add((RecordRange(from, _graph.Dispatches.Length, first: from == 0, last: true), null));
+    }
+
+    /// <summary>One command buffer: (stage-in,) dispatches [from, to), (stage-out).</summary>
+    private IntPtr RecordRange(int from, int to, bool first, bool last)
+    {
+        IntPtr cmd = NewCommandBuffer();
+        var begin = new Vk.VkCommandBufferBeginInfo { SType = VkConst.StCommandBufferBeginInfo };
+        Vk.Check(Vk.vkBeginCommandBuffer(cmd, &begin), "vkBeginCommandBuffer");
+        if (first) RecordStageIn(cmd);
+        if (from < to) RecordDispatcher(cmd, from, to);
+        if (last) RecordStageOut(cmd);
+        Vk.Check(Vk.vkEndCommandBuffer(cmd), "vkEndCommandBuffer");
+        return cmd;
+    }
+
+    private void RecordDispatcher(IntPtr cmd, int from, int to)
+    {
+        var writes = stackalloc Vk.VkWriteDescriptorSet[8];
+        var infos = stackalloc Vk.VkDescriptorBufferInfo[8];
+        for (int i = from; i < to; i++)
+        {
+            var d = _graph.Dispatches[i];
+            if (i > from) _dev.CmdComputeBarrier(cmd);
+            Vk.vkCmdBindPipeline(cmd, VkConst.BindPointCompute, d.Pipe.Pipeline);
+            for (uint b = 0; b < d.Binds.Length; b++)
+            {
+                (VkBuffer buf, ulong off, ulong size) = Resolve(d.Binds[b]);
+                infos[b] = new Vk.VkDescriptorBufferInfo { Buffer = buf.Buffer, Offset = off, Range = size };
+                writes[b] = new Vk.VkWriteDescriptorSet
+                {
+                    SType = VkConst.StWriteDescriptorSet, DstBinding = b,
+                    DescriptorCount = 1, DescriptorType = VkConst.DescStorageBuffer,
+                    PBufferInfo = infos + b,
+                };
+            }
+            _dev.CmdPushDescriptors(cmd, d.Pipe.Layout, writes, (uint)d.Binds.Length);
+            if (d.Pc.Length > 0)
+                fixed (byte* pc = d.Pc)
+                    Vk.vkCmdPushConstants(cmd, d.Pipe.Layout, VkConst.StageComputeShader, 0, (uint)d.Pc.Length, pc);
+            Vk.vkCmdDispatch(cmd, d.Gx, d.Gy, d.Gz);
+        }
+    }
+
     private void Record()
     {
         var begin = new Vk.VkCommandBufferBeginInfo { SType = VkConst.StCommandBufferBeginInfo };
         Vk.Check(Vk.vkBeginCommandBuffer(_cmd, &begin), "vkBeginCommandBuffer");
+        RecordStageIn(_cmd);
+        RecordCompute(_cmd);
+        RecordStageOut(_cmd);
+        Vk.Check(Vk.vkEndCommandBuffer(_cmd), "vkEndCommandBuffer");
+    }
+
+    private void RecordStageIn(IntPtr cmd)
+    {
         if (F16)
         {
             // staging(fp32) -> arena(fp16 input) on the device
-            RecordCvt(_cmd, "f32to16", _stageIn, 0, StageInBytes, Arena, _inOff, InputBytes, (uint)_inFloats);
-            _dev.CmdComputeBarrier(_cmd);
+            RecordCvt(cmd, "f32to16", _stageIn, 0, StageInBytes, Arena, _inOff, InputBytes, (uint)_inFloats);
+            _dev.CmdComputeBarrier(cmd);
         }
         else
         {
             // staging -> arena(input)
             Vk.VkBufferCopy cin = new() { Size = InputBytes, DstOffset = _inOff };
-            Vk.vkCmdCopyBuffer(_cmd, _stageIn.Buffer, Arena.Buffer, 1, &cin);
+            Vk.vkCmdCopyBuffer(cmd, _stageIn.Buffer, Arena.Buffer, 1, &cin);
             // barrier: transfer-write -> shader-read
             Vk.VkMemoryBarrier mb = new()
             {
                 SType = VkConst.StMemoryBarrier,
                 SrcAccessMask = VkConst.AccessTransferWrite, DstAccessMask = VkConst.AccessShaderRead,
             };
-            Vk.vkCmdPipelineBarrier(_cmd, VkConst.PipelineStageTransfer, VkConst.PipelineStageComputeShader, 0,
+            Vk.vkCmdPipelineBarrier(cmd, VkConst.PipelineStageTransfer, VkConst.PipelineStageComputeShader, 0,
                 1, &mb, 0, null, 0, null);
         }
-        RecordCompute(_cmd);
+    }
+
+    private void RecordStageOut(IntPtr cmd)
+    {
         if (F16)
         {
             // arena(fp16 output) -> staging(fp32)
-            _dev.CmdComputeBarrier(_cmd);
-            RecordCvt(_cmd, "f16to32", Arena, _outOff, OutputBytes, _stageOut, 0, StageOutBytes, (uint)_outFloats);
+            _dev.CmdComputeBarrier(cmd);
+            RecordCvt(cmd, "f16to32", Arena, _outOff, OutputBytes, _stageOut, 0, StageOutBytes, (uint)_outFloats);
             Vk.VkMemoryBarrier hb = new()
             {
                 SType = VkConst.StMemoryBarrier,
                 SrcAccessMask = VkConst.AccessShaderWrite, DstAccessMask = VkConst.AccessHostRead,
             };
-            Vk.vkCmdPipelineBarrier(_cmd, VkConst.PipelineStageComputeShader, VkConst.PipelineStageHost, 0,
+            Vk.vkCmdPipelineBarrier(cmd, VkConst.PipelineStageComputeShader, VkConst.PipelineStageHost, 0,
                 1, &hb, 0, null, 0, null);
-            Vk.Check(Vk.vkEndCommandBuffer(_cmd), "vkEndCommandBuffer");
             return;
         }
         // barrier: shader-write -> transfer-read
@@ -328,11 +439,10 @@ internal sealed unsafe class VkInferenceSession : IDisposable
             SType = VkConst.StMemoryBarrier,
             SrcAccessMask = VkConst.AccessShaderWrite, DstAccessMask = VkConst.AccessTransferRead,
         };
-        Vk.vkCmdPipelineBarrier(_cmd, VkConst.PipelineStageComputeShader, VkConst.PipelineStageTransfer, 0,
+        Vk.vkCmdPipelineBarrier(cmd, VkConst.PipelineStageComputeShader, VkConst.PipelineStageTransfer, 0,
             1, &mb2, 0, null, 0, null);
         Vk.VkBufferCopy cout = new() { Size = OutputBytes, SrcOffset = _outOff };
-        Vk.vkCmdCopyBuffer(_cmd, Arena.Buffer, _stageOut.Buffer, 1, &cout);
-        Vk.Check(Vk.vkEndCommandBuffer(_cmd), "vkEndCommandBuffer");
+        Vk.vkCmdCopyBuffer(cmd, Arena.Buffer, _stageOut.Buffer, 1, &cout);
     }
 
     private readonly List<IntPtr> _cvtSets = [];
@@ -373,7 +483,7 @@ internal sealed unsafe class VkInferenceSession : IDisposable
     /// <summary>Debug/test: record a single dispatch list slice and run it.</summary>
     internal void DebugRunRange(int dStart, int dCount)
     {
-        IntPtr cmd = _dev.NewCommandBuffer();
+        IntPtr cmd = NewCommandBuffer();
         IntPtr fence = _dev.NewFence();
         var begin = new Vk.VkCommandBufferBeginInfo { SType = VkConst.StCommandBufferBeginInfo };
         Vk.Check(Vk.vkBeginCommandBuffer(cmd, &begin), "vkBeginCommandBuffer");
@@ -405,7 +515,7 @@ internal sealed unsafe class VkInferenceSession : IDisposable
         _dev.Submit(cmd, fence);
         _dev.WaitFence(fence);
         _dev.DestroyFence(fence);
-        _dev.FreeCommandBuffer(cmd);
+        FreeCommandBuffer(cmd);
     }
 
     /// <summary>
@@ -416,7 +526,7 @@ internal sealed unsafe class VkInferenceSession : IDisposable
     internal Dictionary<string, double> DebugProfile()
     {
         int n = _graph.Dispatches.Length;
-        IntPtr cmd = _dev.NewCommandBuffer();
+        IntPtr cmd = NewCommandBuffer();
         IntPtr fence = _dev.NewFence();
         var writes = stackalloc Vk.VkWriteDescriptorSet[8];
         var infos = stackalloc Vk.VkDescriptorBufferInfo[8];
@@ -479,7 +589,7 @@ internal sealed unsafe class VkInferenceSession : IDisposable
         }
         Vk.vkDestroyQueryPool(_dev.Device, pool, null);
         _dev.DestroyFence(fence);
-        _dev.FreeCommandBuffer(cmd);
+        FreeCommandBuffer(cmd);
         var agg = new Dictionary<string, double>();
         PerDispatch = new (string, double)[n];
         for (int i = 0; i < n; i++)
@@ -520,7 +630,7 @@ internal sealed unsafe class VkInferenceSession : IDisposable
         float[] host = new Span<float>(_stageInMap, _inFloats).ToArray();
         ToStorage(host, _stageInMap, F16);
         _stageIn.Flush(0, InputBytes);
-        IntPtr cmd = _dev.NewCommandBuffer();
+        IntPtr cmd = NewCommandBuffer();
         IntPtr fence = _dev.NewFence();
         var begin = new Vk.VkCommandBufferBeginInfo { SType = VkConst.StCommandBufferBeginInfo };
         Vk.Check(Vk.vkBeginCommandBuffer(cmd, &begin), "vkBeginCommandBuffer");
@@ -530,7 +640,7 @@ internal sealed unsafe class VkInferenceSession : IDisposable
         _dev.Submit(cmd, fence);
         _dev.WaitFence(fence);
         _dev.DestroyFence(fence);
-        _dev.FreeCommandBuffer(cmd);
+        FreeCommandBuffer(cmd);
         host.CopyTo(new Span<float>(_stageInMap, _inFloats));
     }
 
@@ -548,12 +658,25 @@ internal sealed unsafe class VkInferenceSession : IDisposable
         if (!BuffersCurrent) throw new InvalidOperationException("Shared Vulkan buffers were regrown; recreate the session.");
         // staging is fp32 in both modes (fp16 sessions convert on the device)
         _stageIn.Flush(0, StageInBytes);
+        if (_steps is { } steps)
+        {
+            // plans with loops run to completion here: the batches need the gate's state between submits
+            foreach (var (cmd, loop) in steps)
+            {
+                if (loop is not null) { loop.Run(); continue; }
+                _dev.Submit(cmd, _fence);
+                _dev.WaitFence(_fence);
+            }
+            _stageOut.Invalidate(0, StageOutBytes);
+            return;
+        }
         _dev.Submit(_cmd, _fence);
     }
 
     /// <summary>Wait for the submitted run and read the output back.</summary>
     public void Wait()
     {
+        if (_steps is not null) return;   // Wait already done with the loops
         _dev.WaitFence(_fence);
         _stageOut.Invalidate(0, StageOutBytes);
     }
@@ -561,7 +684,10 @@ internal sealed unsafe class VkInferenceSession : IDisposable
     public void Dispose()
     {
         _dev.DestroyFence(_fence);
-        lock (_dev.Sync) _dev.FreeCommandBuffer(_cmd);
+        if (_steps is { } steps)
+            foreach (var (_, loop) in steps) loop?.Dispose();
+        // frees every command buffer of the session and its loops
+        _dev.DestroyCommandPool(_pool);
         // descriptor sets live in the device pool; pool teardown frees them
         if (_shared is null)
         {
@@ -572,4 +698,3 @@ internal sealed unsafe class VkInferenceSession : IDisposable
         _graph.Release();
     }
 }
-

@@ -15,11 +15,32 @@ if (args.Length == 0 || args[0] is "-h" or "--help")
 {
     Console.WriteLine("usage: --workers 1..16 --model tiny|small|medium --input <dataset> --out <json> [--engine sharp|vulkan|metal|auto|c] [--smoke|--benchmark] [--benchmark-kind simd|engine] [--count N] [--warmup N] [--case-id ID] [--replica N] [--c-assets <dir>]");
     Console.WriteLine("       --summarize <file...> [--input <dataset>] [--out-md <path>]");
+    Console.WriteLine("       --doc-ori <upright page image> [--engine sharp|metal|vulkan|auto] [--out <json>]");
+    Console.WriteLine("       --v3 tablecls|table|rec-v5|seal|unwarp|layout|all [--engine sharp|vulkan|metal|auto] [--assets test/assets/v3] [--out <json>]");
+    Console.WriteLine("       --benchmark-v3 tablecls|table|rec-v5|seal|unwarp|layout [--engine ...] [--count N] [--warmup N] [--out <json>]");
+    Console.WriteLine("       --vkprof layout|layout-v4|tablecls|unwarp [--count N] [--f32]   |   --vkdiff tablecls|layout|layout-v4 [--generic]");
     return args.Length == 0 ? 2 : 0;
 }
 
 if (args[0] == "--summarize")
     return BenchSummary.Compare(args.Skip(1).ToArray());
+
+if (args[0] == "--doc-ori")
+    return DocOrientationSmoke.Run(args.Skip(1).ToArray());
+
+if (args[0] == "--v3")
+    return V3Smoke.Run(args.Skip(1).ToArray());
+
+if (args[0] == "--filter-eval")
+    return FilterEval.Run(args.Skip(1).ToArray());
+
+if (args[0] == "--benchmark-v3")
+    return V3Smoke.Benchmark(args.Skip(1).ToArray());
+
+#if !NS20_LIBRARY
+if (args[0] is "--vkprof" or "--vkdiff")
+    return VkProf.Run(args.Skip(1).ToArray(), diff: args[0] == "--vkdiff");
+#endif
 
 int workers = 4;
 string modelType = "tiny";
@@ -93,9 +114,13 @@ var decoded = new (string Name, byte[] Pixels, int W, int H)[files.Length];
 for (int i = 0; i < files.Length; i++)
 {
     // Packed BGR24 (Stride = Width * 3); EXIF orientation is left as stored.
-    using PixelBuffer image = ImageCodecs.Decode(File.ReadAllBytes(files[i]), PixelFormat.Bgr24);
-    byte[] pixels = image.Pixels[..(image.Stride * image.Height)].ToArray();
-    decoded[i] = (Path.GetFileName(files[i]), pixels, image.Width, image.Height);
+    using IImageRowReader reader = ImageCodecs.OpenRowReader(File.OpenRead(files[i]), PixelFormat.Bgr24);
+    int stride = checked(reader.Width * 3);
+    byte[] pixels = new byte[checked(stride * reader.Height)];
+    int y = 0;
+    while (y < reader.Height)
+        y += reader.ReadRows(pixels.AsSpan(y * stride), reader.Height - y, stride);
+    decoded[i] = (Path.GetFileName(files[i]), pixels, reader.Width, reader.Height);
 }
 
 using IBenchEngine engine = BenchEngines.Create(engineName, modelType, workers, cAssetsDir);

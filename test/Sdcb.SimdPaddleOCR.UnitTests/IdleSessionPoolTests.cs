@@ -95,9 +95,9 @@ public class IdleSessionPoolTests
         var trimming=Task.Run(()=>pool.TrimExpired());
         try
         {
-            Assert.True(entered.Wait(TimeSpan.FromSeconds(2)));
+            Assert.True(entered.Wait(TimeSpan.FromSeconds(2), TestContext.Current.CancellationToken));
             var taking=Task.Run(()=>pool.Take());
-            Assert.Same(taking,await Task.WhenAny(taking,Task.Delay(2000)));
+            Assert.Same(taking,await Task.WhenAny(taking,Task.Delay(2000, TestContext.Current.CancellationToken)));
             Assert.Null(await taking);
             var active=new Resource(2);pool.Return(active);Assert.Same(active,pool.Take());
             active.InUse=1;pool.Dispose();Assert.Equal(0,active.Disposals);

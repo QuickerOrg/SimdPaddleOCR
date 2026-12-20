@@ -1,7 +1,7 @@
 namespace Sdcb.SimdPaddleOCR;
 
 /// <summary>
-/// Interleaved source pixel layout for DET / CLS / REC / <see cref="PaddleOcrAll.Run"/>.
+/// Interleaved source pixel layout for DET / CLS / REC / <see cref="PaddleOcrAll.Run(ReadOnlySpan{byte}, int, int, int, ImagePixelFormat, PaddleOcrRunOptions)"/>.
 /// The default <see cref="Bgr24"/> is the historical contract. Other layouts are
 /// read in-place during resize and crop; they are not converted into an extra
 /// BGR image.
@@ -39,6 +39,22 @@ internal static class ImagePixels
         int bpp = BytesPerPixel(format);
         if (stride == 0) return checked(width * bpp);
         if (stride < checked(width * bpp)) throw new ArgumentException("Source stride is too small.");
+        return stride;
+    }
+
+    /// <summary>
+    /// Checks a source image's size, stride and buffer length and returns the resolved stride (0 means
+    /// tightly packed rows).
+    /// </summary>
+    internal static int ValidateSource(ReadOnlySpan<byte> source, int width, int height, int stride, ImagePixelFormat format,
+        string bufferName = "source")
+    {
+        if (width <= 0) throw new ArgumentOutOfRangeException(nameof(width));
+        if (height <= 0) throw new ArgumentOutOfRangeException(nameof(height));
+        if (stride < 0) throw new ArgumentOutOfRangeException(nameof(stride));
+        stride = ResolveStride(width, stride, format);
+        if (source.Length < (long)stride * (height - 1) + (long)width * BytesPerPixel(format))
+            throw new ArgumentException($"The {bufferName} buffer is too small.", bufferName);
         return stride;
     }
 }

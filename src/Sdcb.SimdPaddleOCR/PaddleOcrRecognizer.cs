@@ -2,6 +2,7 @@ using Sdcb.SimdOnnx.Decoding;
 using System.Text;
 using System.Buffers;
 using System.Diagnostics;
+using System.Runtime.CompilerServices;
 using Sdcb.SimdPaddleOCR.OnnxSharp;
 using Sdcb.SimdPaddleOCR.Kernels;
 
@@ -13,10 +14,13 @@ public sealed class PaddleOcrRecognizer : IDisposable
     private readonly Model _model;
     private readonly string[] _labels;
     private readonly int _maxLabelChars;
+    private readonly bool _visualToLogical;
     private readonly PaddleOcrRecognizerOptions _options;
     private readonly CompiledModel _compiled;
     private readonly bool _ownsModel;
     private readonly List<IOcrSession> _sessions = [];
+    private readonly CtcFilterState? _defaultFilter;
+    private readonly ConditionalWeakTable<PaddleOcrCharacterFilter, FilterBox> _filters = new();
     private readonly IdleSessionPool<IOcrSession>? _idleSessions;
     private readonly object _poolLock = new();
     // Cleared the first time a GPU session reports it has fallen back to CPU
@@ -96,10 +100,19 @@ public sealed class PaddleOcrRecognizer : IDisposable
             if (_labels.Length == 0 || !_labels.Any(x => x.Length != 0))
                 throw new InvalidDataException("Dictionary is empty.");
             _maxLabelChars = _labels.Max(static x => x.Length);
+            _visualToLogical = _options.Bidi switch
+            {
+                PaddleOcrBidiMode.None => false,
+                PaddleOcrBidiMode.VisualToLogical => true,
+                PaddleOcrBidiMode.Auto => _labels.Any(PaddleOcrBidi.HasRightToLeft),
+                _ => throw new ArgumentOutOfRangeException(nameof(options)),
+            };
+            if (_options.CharacterFilter is { } filter) _defaultFilter = CtcFilterState.Build(_labels, filter);
         }
         catch
         {
             _idleSessions?.Dispose();
+            _compiled?.Dispose();
             if (ownsModel) _model.Dispose();
             throw;
         }
@@ -130,24 +143,45 @@ public sealed class PaddleOcrRecognizer : IDisposable
     }
 
     public int ClassCount => checked(_labels.Length + 2);
+    /// <summary>True when recognized text is reordered from visual to logical order (see <see cref="PaddleOcrRecognizerOptions.Bidi"/>).</summary>
+    public bool ReordersRightToLeft => _visualToLogical;
     public int TargetWidth => _options.TargetWidth;
 
-    public PaddleOcrRecognitionResult Recognize(ReadOnlySpan<byte> source, int sourceWidth, int sourceHeight,
-        int sourceStride = 0, ImagePixelFormat format = ImagePixelFormat.Bgr24)
-        => Recognize(source, sourceWidth, sourceHeight, sourceStride, format, _compiled.IntraOpThreads, false);
-
     /// <summary>
-    /// Same as <see cref="Recognize(ReadOnlySpan{byte}, int, int, int, ImagePixelFormat)"/>,
-    /// and keeps one <see cref="PaddleOcrCtcSpan"/> per emitted token when
-    /// <paramref name="returnCtcAlignment"/> is true. A span is the half-open
-    /// run of that class: repeated frames are included, blank frames are excluded.
-    /// The flag does not change the graph or the session. False allocates nothing
-    /// beyond the text, and <see cref="PaddleOcrRecognitionResult.CtcSpans"/> stays null.
+    /// Recognizes one text-line crop. <paramref name="options"/> can keep the CTC alignment
+    /// (<see cref="PaddleOcrRunOptions.ReturnCtcAlignment"/>) or override the character filter for this call.
     /// </summary>
     public PaddleOcrRecognitionResult Recognize(ReadOnlySpan<byte> source, int sourceWidth, int sourceHeight,
-        bool returnCtcAlignment, int sourceStride = 0, ImagePixelFormat format = ImagePixelFormat.Bgr24)
+        int sourceStride = 0, ImagePixelFormat format = ImagePixelFormat.Bgr24, PaddleOcrRunOptions? options = null)
         => Recognize(source, sourceWidth, sourceHeight, sourceStride, format, _compiled.IntraOpThreads,
-            returnCtcAlignment);
+            ResolveRequest(options));
+
+    /// <summary>
+    /// 2.x overload: same as <see cref="Recognize(ReadOnlySpan{byte}, int, int, int, ImagePixelFormat, PaddleOcrRunOptions)"/>
+    /// with <see cref="PaddleOcrRunOptions.ReturnCtcAlignment"/> = <paramref name="returnCtcAlignment"/>.
+    /// </summary>
+    [Obsolete("Use Recognize(source, width, height, stride, format, new PaddleOcrRunOptions { ReturnCtcAlignment = true }). This overload may be removed in a future major version.")]
+    public PaddleOcrRecognitionResult Recognize(ReadOnlySpan<byte> source, int sourceWidth, int sourceHeight,
+        bool returnCtcAlignment, int sourceStride = 0, ImagePixelFormat format = ImagePixelFormat.Bgr24)
+        => Recognize(source, sourceWidth, sourceHeight, sourceStride, format,
+            returnCtcAlignment ? PaddleOcrRunOptions.CtcAlignment : null);
+
+    /// <summary>Alignment flag and character filter of a call (the per-call filter, else the options default).</summary>
+    internal CtcDecodeRequest ResolveRequest(PaddleOcrRunOptions? options) =>
+        new(options?.ReturnCtcAlignment ?? false, ResolveFilter(options?.CharacterFilter));
+
+    internal CtcFilterState? ResolveFilter(PaddleOcrCharacterFilter? filter)
+    {
+        if (filter is null || ReferenceEquals(filter, _options.CharacterFilter)) return _defaultFilter;
+        if (filter.IsNone) return null;
+        return _filters.GetValue(filter, f => new FilterBox(CtcFilterState.Build(_labels, f))).State;
+    }
+
+    private sealed class FilterBox
+    {
+        public FilterBox(CtcFilterState? state) => State = state;
+        public CtcFilterState? State { get; }
+    }
 
     /// <summary>
     /// Per-call intra-op override for the line stage: callers that own idle
@@ -157,7 +191,7 @@ public sealed class PaddleOcrRecognizer : IDisposable
     /// arithmetic, so results are identical at any budget.
     /// </summary>
     internal PaddleOcrRecognitionResult Recognize(ReadOnlySpan<byte> source, int sourceWidth, int sourceHeight,
-        int sourceStride, ImagePixelFormat format, int intraOpThreads, bool returnCtcAlignment)
+        int sourceStride, ImagePixelFormat format, int intraOpThreads, CtcDecodeRequest request)
     {
         if (_disposed) throw new ObjectDisposedException(nameof(PaddleOcrRecognizer));
         sourceStride = ImagePixels.ResolveStride(sourceWidth, sourceStride, format);
@@ -188,7 +222,7 @@ public sealed class PaddleOcrRecognizer : IDisposable
                 targetWidth, inputSpan, session.InputIsNhwc, format);
             if (profile) PipelineProfiler.Add(PipelineProfiler.RecPreprocess, started);
             started = profile ? PipelineProfiler.Now() : 0;
-            CtcDecodeInput decoded = RunCtcGraph(session, inputSpan);
+            CtcDecodeInput decoded = RunCtcGraph(session, inputSpan, request.Filter);
             if (profile) PipelineProfiler.Add(PipelineProfiler.RecGraph, started);
             try
             {
@@ -203,7 +237,7 @@ public sealed class PaddleOcrRecognizer : IDisposable
                 started = profile ? PipelineProfiler.Now() : 0;
                 PaddleOcrRecognitionResult result = Decode(decoded.Dense, decoded.Indices,
                     decoded.Scores, timeSteps, resizedWidth, targetWidth, decoded.DenseIsLogits,
-                    returnCtcAlignment);
+                    request);
                 if (profile) PipelineProfiler.Add(PipelineProfiler.RecDecode, started);
                 return result;
             }
@@ -277,11 +311,11 @@ public sealed class PaddleOcrRecognizer : IDisposable
     /// <summary>
     /// Recognizes several same-target-width crops in one batched graph run.
     /// Every kernel iterates the batch dimension with per-sample math, so each
-    /// line's result is bit-identical to a standalone <see cref="Recognize"/>.
+    /// line's result is bit-identical to a standalone <see cref="Recognize(ReadOnlySpan{byte}, int, int, int, ImagePixelFormat, PaddleOcrRunOptions)"/>.
     /// </summary>
     internal void RecognizeBatch(byte[] cropBuffer, int[] offsets, int[] cropBytes,
         int[] widths, int[] heights, ReadOnlySpan<int> lineIndices, int targetWidth,
-        PaddleOcrRecognitionResult[] results, int intraOpThreads, bool returnCtcAlignment)
+        PaddleOcrRecognitionResult[] results, int intraOpThreads, CtcDecodeRequest request)
     {
         if (_disposed) throw new ObjectDisposedException(nameof(PaddleOcrRecognizer));
         int n = lineIndices.Length;
@@ -314,7 +348,7 @@ public sealed class PaddleOcrRecognizer : IDisposable
             }
             if (profile) PipelineProfiler.Add(PipelineProfiler.RecPreprocess, started);
             started = profile ? PipelineProfiler.Now() : 0;
-            CtcDecodeInput decoded = RunCtcGraph(session, input);
+            CtcDecodeInput decoded = RunCtcGraph(session, input, request.Filter);
             if (profile) PipelineProfiler.Add(PipelineProfiler.RecGraph, started);
             try
             {
@@ -334,7 +368,7 @@ public sealed class PaddleOcrRecognizer : IDisposable
                         decoded.IsCompact ? [] : decoded.Dense.Slice(k * sampleOutput, sampleOutput),
                         decoded.IsCompact ? decoded.Indices.Slice(k * timeSteps, timeSteps) : [],
                         decoded.IsCompact ? decoded.Scores.Slice(k * timeSteps, timeSteps) : [],
-                        timeSteps, resizedWidths[k], targetWidth, decoded.DenseIsLogits, returnCtcAlignment);
+                        timeSteps, resizedWidths[k], targetWidth, decoded.DenseIsLogits, request);
                 if (profile) PipelineProfiler.Add(PipelineProfiler.RecDecode, started);
             }
             finally { decoded.Dispose(); }
@@ -361,7 +395,7 @@ public sealed class PaddleOcrRecognizer : IDisposable
     internal bool TryRecognizeUnitsBatched(byte[] cropBuffer, int[] offsets, int[] cropBytes,
         int[] widths, int[] heights, IReadOnlyList<int[]> units, int[] recWidths,
         PaddleOcrRecognitionResult[] results, int intraOpThreads, int preprocessWorkers,
-        bool returnCtcAlignment)
+        CtcDecodeRequest request)
     {
         if (_disposed) throw new ObjectDisposedException(nameof(PaddleOcrRecognizer));
         if (units.Count == 0) return true;
@@ -436,12 +470,13 @@ public sealed class PaddleOcrRecognizer : IDisposable
                 lineStart[u + 1] = lineStart[u] + units[u].Length;
             }
             int totalRows = rowStart[units.Count];
+            RestrictedCtcProjection? restricted = request.Filter?.For(head.Projection);
             int[] indices = PooledArrays.Rent<int>(totalRows);
             float[] scores = PooledArrays.Rent<float>(totalRows);
             try
             {
 #if NET10_0_OR_GREATER
-                bool compactGpu = Experimental.GpuCompactHead.Enabled && session is OnnxSharp.GpuOcrSession;
+                bool compactGpu = restricted is null && Experimental.GpuCompactHead.Enabled && session is OnnxSharp.GpuOcrSession;
 #else
                 const bool compactGpu = false;
 #endif
@@ -455,6 +490,11 @@ public sealed class PaddleOcrRecognizer : IDisposable
                     for (int u = first; u < first + count; u++)
                         if (offsets[u] != rowStart[u] * outputInner)
                             throw new InvalidOperationException("REC activations are not contiguous.");
+                    if (restricted is not null)
+                        restricted.ArgMaxUnits(acts.AsSpan(r0 * head.Inner, (r1 - r0) * head.Inner),
+                            batches.AsSpan(first, count), rows.AsSpan(first, count),
+                            indices.AsSpan(r0, r1 - r0), scores.AsSpan(r0, r1 - r0), intraOpThreads);
+                    else
 #if NET10_0_OR_GREATER
                     if (compactGpu)
                     {
@@ -478,7 +518,7 @@ public sealed class PaddleOcrRecognizer : IDisposable
                         {
                             int row = rowStart[u] + i * T, line = lineStart[u] + i;
                             results[units[u][i]] = Decode([], indices.AsSpan(row, T), scores.AsSpan(row, T),
-                                T, resized[line], shapes[u][3], false, returnCtcAlignment);
+                                T, resized[line], shapes[u][3], false, request);
                         }
                     }
                     return true;
@@ -523,10 +563,10 @@ public sealed class PaddleOcrRecognizer : IDisposable
     /// method owns compact ArgMax scratch via ArrayPool (Recognizer is
     /// concurrent across rented sessions, so instance fields are unsafe).
     /// </summary>
-    private CtcDecodeInput RunCtcGraph(IOcrSession session, ReadOnlySpan<float> input)
+    private CtcDecodeInput RunCtcGraph(IOcrSession session, ReadOnlySpan<float> input, CtcFilterState? filter)
     {
 #if NET10_0_OR_GREATER
-        if (Experimental.GpuCompactHead.Enabled && session is OnnxSharp.GpuOcrSession gpu
+        if (filter is null && Experimental.GpuCompactHead.Enabled && session is OnnxSharp.GpuOcrSession gpu
             && gpu.TryRunCompactCtc(input, out var compactIndices, out var compactScores, out int compactCount))
             return CtcDecodeInput.Compact(compactIndices, compactScores, compactCount);
 #endif
@@ -536,6 +576,15 @@ public sealed class PaddleOcrRecognizer : IDisposable
             int[] indices = PooledArrays.Rent<int>(rowCount);
             float[] scores = PooledArrays.Rent<float>(rowCount);
             long matMulStarted = session.IsProfilingEnabled ? Stopwatch.GetTimestamp() : 0;
+            if (filter is not null && ops.Activations.Length == rowCount * ops.Inner)
+            {
+                // any head width: the restricted projection always produces compact rows
+                filter.For(ops.Projection).ArgMax(ops.Activations, ops.Batch, ops.Rows,
+                    indices.AsSpan(0, rowCount), scores.AsSpan(0, rowCount), session.IntraOpThreads);
+                if (matMulStarted != 0)
+                    session.NoteProfile("MatMul", matMulStarted);
+                return CtcDecodeInput.Compact(indices, scores, rowCount);
+            }
             bool profileProjection = PipelineProfiler.Enabled;
             long projectionStarted = profileProjection ? PipelineProfiler.Now() : 0;
             bool projected = ops.Projection.IsFused && ops.Activations.Length == rowCount * ops.Inner
@@ -573,9 +622,13 @@ public sealed class PaddleOcrRecognizer : IDisposable
 
     private PaddleOcrRecognitionResult Decode(ReadOnlySpan<float> dense,
         ReadOnlySpan<int> compactIndices, ReadOnlySpan<float> compactScores,
-        int timeSteps, int resizedWidth, int tensorWidth, bool denseIsLogits, bool returnCtcAlignment)
-        => DecodeCtc(_labels, _maxLabelChars, returnCtcAlignment,
-            dense, compactIndices, compactScores, timeSteps, resizedWidth, tensorWidth, denseIsLogits);
+        int timeSteps, int resizedWidth, int tensorWidth, bool denseIsLogits, CtcDecodeRequest request)
+    {
+        PaddleOcrRecognitionResult result = DecodeCtc(_labels, _maxLabelChars, request.Capture,
+            dense, compactIndices, compactScores, timeSteps, resizedWidth, tensorWidth, denseIsLogits,
+            request.Allowed);
+        return _visualToLogical ? result with { Text = PaddleOcrBidi.VisualToLogical(result.Text) } : result;
+    }
 
     /// <summary>
     /// Greedy CTC decode. Each emitted token's span is the half-open run of
@@ -585,9 +638,11 @@ public sealed class PaddleOcrRecognizer : IDisposable
     /// </summary>
     internal static PaddleOcrRecognitionResult DecodeCtc(string[] labels, int maxLabelChars, bool capture,
         ReadOnlySpan<float> dense, ReadOnlySpan<int> compactIndices, ReadOnlySpan<float> compactScores,
-        int timeSteps, int resizedWidth, int tensorWidth, bool denseIsLogits)
+        int timeSteps, int resizedWidth, int tensorWidth, bool denseIsLogits,
+        ReadOnlySpan<int> allowed = default)
     {
         bool compact = !compactIndices.IsEmpty;
+        bool filtered = !allowed.IsEmpty;
         int classCount = checked(labels.Length + 2);
         int previous = 0, emitted = 0, textLength = 0, open = -1;
         double scoreSum = 0;
@@ -613,6 +668,7 @@ public sealed class PaddleOcrRecognizer : IDisposable
                     best = compactIndices[step];
                     bestValue = compactScores[step];
                 }
+                else if (filtered) best = ArgMaxAllowed(rowValues, allowed, out bestValue);
                 else best = CtcGreedyDecoder.ArgMax(rowValues, out bestValue);
                 if (best != 0 && (step == 0 || best != previous))
                 {
@@ -632,6 +688,8 @@ public sealed class PaddleOcrRecognizer : IDisposable
                     // and CTC-repeat rows need no exp at all.
                     float probability = compact
                         ? bestValue
+                        : filtered
+                        ? AllowedProbability(rowValues, allowed, bestValue, denseIsLogits)
                         : denseIsLogits
                         ? CtcGreedyDecoder.MaxProbability(rowValues, bestValue)
                         : bestValue;
@@ -674,6 +732,32 @@ public sealed class PaddleOcrRecognizer : IDisposable
             PooledArrays.Return(rented);
             PooledArrays.Return(runs);
         }
+    }
+
+    // Dense rows under a character filter: argmax over the allowed classes (ascending, so ties keep
+    // the lower class like the full argmax) and the winner's probability renormalized over them.
+    private static int ArgMaxAllowed(ReadOnlySpan<float> row, ReadOnlySpan<int> allowed, out float max)
+    {
+        int best = allowed[0];
+        max = row[best];
+        for (int j = 1; j < allowed.Length; j++)
+        {
+            float v = row[allowed[j]];
+            if (v > max) { max = v; best = allowed[j]; }
+        }
+        return best;
+    }
+
+    private static float AllowedProbability(ReadOnlySpan<float> row, ReadOnlySpan<int> allowed, float best, bool logits)
+    {
+        double sum = 0;
+        if (logits)
+        {
+            foreach (int c in allowed) sum += Math.Exp(row[c] - best);
+            return (float)(1 / sum);
+        }
+        foreach (int c in allowed) sum += row[c];
+        return sum > 0 ? (float)(best / sum) : 0;
     }
 
     private static PaddleOcrCtcSpan[] MaterializeRuns(string[] labels, CtcRun[] runs, int emitted)

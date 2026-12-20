@@ -21,18 +21,34 @@ public sealed class PaddleOcrDetectorOptions
     /// </summary>
     public int MaxPooledSessions { get; init; } = Environment.ProcessorCount;
     public int LimitSideLength { get; init; } = 960;
+    /// <summary>
+    /// Opt-in detector upscale: when the image's short side is below this value
+    /// it is enlarged toward it, never past <see cref="LimitSideLength"/> on the
+    /// long side. <c>0</c> (default) only downscales, as PaddleOCR's
+    /// <c>limit_type: max</c> does.
+    /// </summary>
+    public int MinSideLength { get; init; }
     public int MaxCandidates { get; init; } = 3000;
     public bool UseDilation { get; init; }
     // PP-OCRv6 official DBPostProcess configuration uses bitmap threshold
-    // 0.2 and unclip ratio 1.4. Tiny uses box_thresh=0.4 while small/medium
-    // use 0.45; Detector applies that model-aware default when this property
-    // is not explicitly set.
+    // 0.2. Tiny uses box_thresh=0.4 while small/medium use 0.45; Detector
+    // applies that model-aware default when BoxThreshold is not explicitly set.
     public float BitmapThreshold { get; init; } = 0.2f;
     private float _boxThreshold = 0.45f;
     private bool _boxThresholdSet;
     public float BoxThreshold { get => _boxThreshold; init { _boxThreshold = value; _boxThresholdSet = true; } }
     internal bool HasExplicitBoxThreshold => _boxThresholdSet;
-    public float UnclipRatio { get; init; } = 1.4f;
+    private float _unclipRatio = 1.6f;
+    private bool _unclipRatioSet;
+    /// <summary>
+    /// Outward offset of each detected box, as a multiple of area / perimeter.
+    /// When not set, the detector uses 1.4 for the tiny detector (the upstream
+    /// PP-OCRv6 value) and 1.6 for every other detector: the upstream 1.4 leaves
+    /// small/medium boxes almost touching the glyphs, and 1.6 measurably improves
+    /// recognition (mostly word spacing) while narrowing the recognizer input.
+    /// </summary>
+    public float UnclipRatio { get => _unclipRatio; init { _unclipRatio = value; _unclipRatioSet = true; } }
+    internal bool HasExplicitUnclipRatio => _unclipRatioSet;
     public long MaxImagePixels { get; init; } = 40_000_000;
     /// <summary>Compute backend for the detection graph. Default <see cref="OcrBackend.Auto"/>.</summary>
     public OcrBackend Backend { get; init; } = OcrBackend.Auto;
@@ -60,7 +76,7 @@ public sealed class PaddleOcrDocumentOrientationOptions
 {
     /// <summary>Compute backend for the orientation graph. Default <see cref="OcrBackend.Auto"/>.</summary>
     public OcrBackend Backend { get; init; } = OcrBackend.Auto;
-    /// <summary>CPU operator threads; 0 (default) uses up to 4 logical processors, otherwise 1 to 16.</summary>
+    /// <summary>CPU operator threads per call; 0 (default) uses every logical processor up to 16, otherwise 1 to 16.</summary>
     public int IntraOpThreads { get; init; }
     public long MaxImagePixels { get; init; } = 40_000_000;
     /// <summary>
@@ -101,6 +117,17 @@ public sealed class PaddleOcrRecognizerOptions
     public long MaxImagePixels { get; init; } = 40_000_000;
     /// <summary>Compute backend for the recognition graph. Default <see cref="OcrBackend.Auto"/>.</summary>
     public OcrBackend Backend { get; init; } = OcrBackend.Auto;
+    /// <summary>
+    /// Right-to-left text ordering. Default <see cref="PaddleOcrBidiMode.Auto"/>: reordered to logical
+    /// order only for dictionaries with right-to-left letters (e.g. the PP-OCRv5 Arabic model).
+    /// </summary>
+    public PaddleOcrBidiMode Bidi { get; init; } = PaddleOcrBidiMode.Auto;
+    /// <summary>
+    /// Default character filter of every call (null: no filter), e.g. <see cref="PaddleOcrCharacterFilter.Digits"/>.
+    /// A call can override it with <see cref="PaddleOcrRunOptions.CharacterFilter"/>. Scores are renormalized over
+    /// the allowed classes; see <see cref="PaddleOcrCharacterFilter"/>.
+    /// </summary>
+    public PaddleOcrCharacterFilter? CharacterFilter { get; init; }
 }
 
 /// <summary>
@@ -164,6 +191,17 @@ public sealed class PaddleOcrOptions
     private bool _recBatchLinesSet;
     internal bool HasExplicitRecBatchLines => _recBatchLinesSet;
     public long MaxCropPixels { get; init; } = 16_000_000;
+    /// <summary>
+    /// Pixel word-gap spaces. When positive, a space is inserted between two
+    /// recognized tokens if the crop has a run of empty columns between them
+    /// at least this many line heights wide (e.g. <c>0.3</c>). The recognizer
+    /// often drops spaces between CJK text and Latin / digits; this recovers
+    /// them from the pixels. Spaces next to an existing space or full-width
+    /// CJK punctuation are never inserted. Inserted spaces are not CTC tokens,
+    /// so <see cref="PaddleOcrLine.CtcSpans"/> does not contain them.
+    /// <c>0</c> (default) leaves the recognizer text unchanged.
+    /// </summary>
+    public float SpaceGapRatio { get; init; }
     public PaddleOcrDetectorOptions Detector { get; init; } = new();
     public PaddleOcrClassifierOptions Classifier { get; init; } = new();
     public PaddleOcrRecognizerOptions Recognizer { get; init; } = new();
@@ -201,9 +239,13 @@ public readonly record struct PaddleOcrClassificationResult(uint Label, float Sc
 }
 
 /// <summary>CTC decode of one crop. <see cref="CtcSpans"/> is null unless alignment was requested.</summary>
+/// <param name="Text">Decoded text.</param>
+/// <param name="Score">Mean probability of the emitted tokens; 0 when nothing was emitted.</param>
+/// <param name="EmittedCount">Number of tokens the greedy CTC decode emitted.</param>
 /// <param name="ResizedWidth">
 /// Recognizer content width after the height-48 resize, before right padding.
 /// </param>
+/// <param name="TimeSteps">CTC time steps spanning <see cref="TensorWidth"/>.</param>
 public readonly record struct PaddleOcrRecognitionResult(string Text, float Score, int EmittedCount,
     int ResizedWidth, int TimeSteps)
 {
@@ -215,8 +257,10 @@ public readonly record struct PaddleOcrRecognitionResult(string Text, float Scor
     public int TensorWidth { get; init; }
 
     /// <summary>
-    /// One <see cref="PaddleOcrCtcSpan"/> per emitted token, in reading order.
-    /// Null when this call did not pass <c>returnCtcAlignment: true</c>.
+    /// One <see cref="PaddleOcrCtcSpan"/> per emitted token, in visual (left-to-right) order; for
+    /// right-to-left text reordered by <see cref="PaddleOcrBidiMode.VisualToLogical"/> this differs from
+    /// the order of <see cref="Text"/>.
+    /// Null when this call did not pass <see cref="PaddleOcrRunOptions.ReturnCtcAlignment"/>.
     /// An empty array means alignment was captured and the line emitted nothing.
     /// </summary>
     public PaddleOcrCtcSpan[]? CtcSpans { get; init; }
@@ -252,7 +296,7 @@ public sealed class PaddleOcrLine
     public required uint EmittedCount { get; init; }
     /// <summary>
     /// CTC emissions for this line. Null unless this call passed
-    /// <c>returnCtcAlignment: true</c>.
+    /// <see cref="PaddleOcrRunOptions.ReturnCtcAlignment"/>.
     /// </summary>
     public PaddleOcrCtcSpan[]? CtcSpans { get; init; }
     /// <summary>Recognizer content width. See <see cref="PaddleOcrRecognitionResult.ResizedWidth"/>.</summary>
@@ -264,8 +308,8 @@ public sealed class PaddleOcrLine
 
     /// <summary>
     /// Maps <see cref="CtcSpans"/> onto <see cref="Box"/>. Blank gaps between
-    /// spans are split at their midpoint. Requires <c>returnCtcAlignment: true</c>
-    /// on the <see cref="PaddleOcrAll.Run"/> or <see cref="PaddleOcrRecognizer.Recognize"/>
+    /// spans are split at their midpoint. Requires <see cref="PaddleOcrRunOptions.ReturnCtcAlignment"/>
+    /// on the <see cref="PaddleOcrAll.Run(ReadOnlySpan{byte}, int, int, int, ImagePixelFormat, PaddleOcrRunOptions)"/> or <see cref="PaddleOcrRecognizer.Recognize(ReadOnlySpan{byte}, int, int, int, ImagePixelFormat, PaddleOcrRunOptions)"/>
     /// call that produced this line.
     /// </summary>
     public PaddleOcrCharacterBox[] EstimateCharacterBoxes() => PaddleOcrCharacterBoxes.Estimate(this);

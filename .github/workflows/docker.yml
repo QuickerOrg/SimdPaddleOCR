@@ -1,0 +1,129 @@
+name: docker
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - 'v*'
+    paths:
+      - src/**
+      - models/**
+      - external/**
+      - examples/SimdPaddleOCR.Server/**
+      - examples/sample.jpg
+      - test/assets/v3/*.jpg
+      - test/assets/v3/*.png
+      - test/assets/v3/rec/korean.png
+      - Directory.Build.props
+      - Directory.Build.targets
+      - nuget.config
+      - .github/workflows/docker.yml
+  workflow_dispatch:
+    inputs:
+      push_latest:
+        description: "Also push the 'latest' tag"
+        type: boolean
+        default: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: true
+
+      - name: Compute container tags
+        id: tags
+        shell: bash
+        run: |
+          tags=("r-${GITHUB_RUN_NUMBER}")
+
+          if [[ "${GITHUB_REF_TYPE}" == "tag" && "${GITHUB_REF_NAME}" == v* ]]; then
+            version="${GITHUB_REF_NAME#v}"
+            tags+=("${version}")
+            if [[ "${version}" != *-* ]]; then
+              if [[ "${version}" =~ ^([0-9]+\.[0-9]+)\.[0-9]+$ ]]; then
+                tags+=("${BASH_REMATCH[1]}")
+              fi
+              tags+=("latest")
+            fi
+          elif [[ "${{ inputs.push_latest }}" == "true" ]]; then
+            tags+=("latest")
+          fi
+
+          # Join with semicolons; pass quoted to MSBuild so it splits ContainerImageTags as a list.
+          joined=$(IFS=';'; echo "${tags[*]}")
+          display=$(IFS=','; echo "${tags[*]}")
+
+          echo "tags_msbuild=${joined}" >> "${GITHUB_OUTPUT}"
+          echo "tags_display=${display}" >> "${GITHUB_OUTPUT}"
+          echo "Publishing sdcb/simdpaddleocr with tags: ${display}"
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: examples/SimdPaddleOCR.Server/web/package-lock.json
+
+      # built once here; the publishes below pass -p:WebBuild=false and pick up wwwroot/
+      - name: Build the web app
+        working-directory: examples/SimdPaddleOCR.Server/web
+        run: |
+          npm ci --no-audit --no-fund
+          npm run build
+
+      - name: Smoke test the HTTP API
+        shell: bash
+        run: |
+          set -euo pipefail
+          app="${RUNNER_TEMP}/ocr-app"
+          dotnet publish examples/SimdPaddleOCR.Server -c Release -p:WebBuild=false -o "$app"
+          # the content root (wwwroot/) is the working directory, as in the container
+          (cd "$app" && ASPNETCORE_URLS=http://127.0.0.1:8080 OCR__Backend=Cpu OCR__Preload=tiny \
+            exec dotnet SimdPaddleOCR.Server.dll) > "${RUNNER_TEMP}/ocr.log" 2>&1 &
+          trap 'kill %1 || true; echo "--- server log"; tail -n 50 "${RUNNER_TEMP}/ocr.log"' EXIT
+          url=http://127.0.0.1:8080
+          for i in $(seq 1 120); do curl -sf "$url/health/ready" > /dev/null && break; sleep 1; done
+          curl -sf "$url/health/ready"; echo
+          curl -sf "$url/" | grep -qi '<!doctype html' && echo "ok   web app"
+          curl -sf "$url/samples/layout.jpg" -o /dev/null && echo "ok   samples"
+
+          check() { # name, expected status, jq assertion, curl args...
+            local name=$1 status=$2 assertion=$3 response="${RUNNER_TEMP}/response.json" code; shift 3
+            code=$(curl -s -o "$response" -w '%{http_code}' "$@")
+            if [[ "$code" == "$status" ]] && jq -e "$assertion" "$response" > /dev/null; then
+              echo "ok   $name"
+            else
+              echo "FAIL $name (HTTP $code): $(head -c 500 "$response")"
+              exit 1
+            fi
+          }
+          check "system" 200 '(.server.version | length) > 0' "$url/api/v1/system"
+          check "ocr digits" 200 '(.lines | length) > 0 and all(.lines[].text; test("^[0-9]+$"))' \
+            -F file=@examples/sample.jpg --form-string characterPreset=digits "$url/api/v1/ocr"
+          check "ocr korean" 200 '.language == "korean" and (.text | length) > 0' \
+            -F file=@test/assets/v3/rec/korean.png --form-string language=korean "$url/api/v1/ocr"
+          check "ocr raw body" 200 '(.lines | length) > 0' \
+            -H 'Content-Type: image/jpeg' --data-binary @examples/sample.jpg "$url/api/v1/ocr"
+          check "document" 200 'any(.regions[]; .kind == "table" and (.table.html | length) > 0) and (.markdown | length) > 0' \
+            -F file=@test/assets/v3/layout.jpg "$url/api/v1/document"
+          check "unwarp json" 200 '.image.contentType == "image/jpeg" and (.image.data | length) > 0' \
+            -F file=@test/assets/v3/unwarp.jpg --form-string format=json "$url/api/v1/unwarp"
+          check "unknown endpoint" 404 '.code == "not_found"' "$url/api/v1/nope"
+
+      - name: Build and push multi-arch container image
+        env:
+          SDK_CONTAINER_REGISTRY_UNAME: sdcb
+          SDK_CONTAINER_REGISTRY_PWORD: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          dotnet publish examples/SimdPaddleOCR.Server \
+            -c Release \
+            -p:WebBuild=false \
+            /t:PublishContainer \
+            -p:PublishMultiArchContainer=true \
+            -p:ContainerRegistry=docker.io \
+            -p:ContainerRepository=sdcb/simdpaddleocr \
+            -p:ContainerImageTags="\"${{ steps.tags.outputs.tags_msbuild }}\""

@@ -14,7 +14,7 @@ internal static class CpuHeadTimingExperiment
         using var input = File.OpenRead(Path.Combine(args[1], "rec.onnx"));
         using var model = Model.Load(input);
         var p = ModelHeads.FindSoftmaxHead(model.Onnx, [1, 3, 48, 320],
-            Sdcb.SimdPaddleOCR.OnnxSharp.CompiledModel.Options)!.Projection!;
+            Sdcb.SimdPaddleOCR.OnnxSharp.CompiledModel.DefaultOptions)!.Projection!;
         var head = new CtcProjection(p.Weights, p.Bias, p.Inner, p.Columns);
         var results = new List<object>();
         using var process = Process.GetCurrentProcess();

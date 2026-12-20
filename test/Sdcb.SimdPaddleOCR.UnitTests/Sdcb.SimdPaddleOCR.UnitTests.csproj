@@ -1,10 +1,10 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
     <OutputType>Exe</OutputType>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <TargetFramework>net10.0</TargetFramework>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
-    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <LangVersion>preview</LangVersion>
     <IsPackable>false</IsPackable>
     <RootNamespace>Sdcb.SimdPaddleOCR.UnitTests</RootNamespace>
@@ -22,6 +22,7 @@
       <IncludeAssets>runtime; build; native; contentfiles; analyzers; buildtransitive</IncludeAssets>
     </PackageReference>
     <PackageReference Include="xunit.v3" Version="3.2.2" />
+    <PackageReference Include="Sdcb.SimdCodecs" Version="2.1.0" />
   </ItemGroup>
   <ItemGroup Condition="'$(UseNs20Library)' == 'true'">
     <!-- SetTargetFramework does not flow ns2.0 PackageReferences into the net10 host deps.json. -->
@@ -33,11 +34,18 @@
     </ProjectReference>
     <ProjectReference Include="..\..\src\models\Sdcb.SimdPaddleOCR.Models.TextLineOrientation\Sdcb.SimdPaddleOCR.Models.TextLineOrientation.csproj" />
     <ProjectReference Include="..\..\src\models\Sdcb.SimdPaddleOCR.Models.ChineseV6Tiny\Sdcb.SimdPaddleOCR.Models.ChineseV6Tiny.csproj" />
+    <ProjectReference Include="..\..\src\models\Sdcb.SimdPaddleOCR.Models.ChineseV6Small\Sdcb.SimdPaddleOCR.Models.ChineseV6Small.csproj" />
   </ItemGroup>
   <ItemGroup>
     <EmbeddedResource Include="Fixtures/FusedCtcScore.onnx.gz" />
     <EmbeddedResource Include="Fixtures/DocOrientationTiny*.onnx.gz" LogicalName="Fixtures.%(Filename)%(Extension)" />
+    <EmbeddedResource Include="Fixtures/MultiOutput.onnx.gz" LogicalName="Fixtures.MultiOutput.onnx.gz" />
+    <EmbeddedResource Include="Fixtures/SealTiny.onnx.gz" LogicalName="Fixtures.SealTiny.onnx.gz" />
+    <EmbeddedResource Include="Fixtures/UnwarpTiny.onnx.gz" LogicalName="Fixtures.UnwarpTiny.onnx.gz" />
+    <EmbeddedResource Include="Fixtures/LayoutTiny.onnx.gz" LogicalName="Fixtures.LayoutTiny.onnx.gz" />
     <EmbeddedResource Include="Assets/Orientation/preprocess.json" LogicalName="Assets.Orientation.preprocess.json" />
+    <!-- 3.0 model test images and PaddleX goldens (build/create-v3-goldens.py) -->
+    <None Include="../assets/v3/**/*" LinkBase="assets/v3" CopyToOutputDirectory="PreserveNewest" />
     <Using Include="Xunit" />
   </ItemGroup>
 </Project>

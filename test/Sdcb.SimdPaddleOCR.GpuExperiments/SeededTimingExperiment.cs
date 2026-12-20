@@ -25,7 +25,7 @@ internal static class SeededTimingExperiment
         if(!Avx2.IsSupported||Avx512F.IsSupported)throw new InvalidOperationException("AVX2 prototype required");
         using var input=File.OpenRead(Path.Combine(args[1],"rec.onnx"));
         using var model=Model.Load(input);
-        var p=ModelHeads.FindSoftmaxHead(model.Onnx,[1,3,48,320],Sdcb.SimdPaddleOCR.OnnxSharp.CompiledModel.Options)!.Projection!;
+        var p=ModelHeads.FindSoftmaxHead(model.Onnx,[1,3,48,320],Sdcb.SimdPaddleOCR.OnnxSharp.CompiledModel.DefaultOptions)!.Projection!;
         var head=new CtcProjection(p.Weights,p.Bias,p.Inner,p.Columns);
         var items=JsonSerializer.Deserialize<Feature[]>(File.ReadAllText(args[2]),new JsonSerializerOptions{PropertyNameCaseInsensitive=true})!;
         var work=items.Select(f=>{

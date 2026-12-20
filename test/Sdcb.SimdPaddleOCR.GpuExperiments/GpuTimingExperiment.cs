@@ -17,7 +17,7 @@ internal static class GpuTimingExperiment
         foreach (var (batch, width) in new[] { (1, 320), (1, 800), (1, 1152), (8, 320), (16, 320) })
         {
             int[] shape = [batch, 3, 48, width];
-            var head = ModelHeads.FindSoftmaxHead(model.Onnx, shape, OcrCompiledModel.Options)!.Projection!;
+            var head = ModelHeads.FindSoftmaxHead(model.Onnx, shape, OcrCompiledModel.DefaultOptions)!.Projection!;
             string[] kernels = ["activation", "baseline", "subgroup", "online"];
             if(Environment.GetEnvironmentVariable("SIMD_OCR_GPU_PROFILE_FP32")=="1")kernels=["activation","baseline","fp16-control","fp32"];
             if (Environment.GetEnvironmentVariable("SIMD_OCR_EXPERIMENT_GPU_PROFILE_REVERSE") == "1")
@@ -25,7 +25,7 @@ internal static class GpuTimingExperiment
             foreach (string kernel in kernels)
             {
                 bool compact = kernel != "activation";
-                var options = OcrCompiledModel.Options with
+                var options = OcrCompiledModel.DefaultOptions with
                 {
                     Vec4Eltwise = true,
                     OutputName = compact ? null : head.ActivationName,

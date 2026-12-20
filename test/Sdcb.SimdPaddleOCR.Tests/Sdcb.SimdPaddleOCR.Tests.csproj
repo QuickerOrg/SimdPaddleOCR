@@ -20,9 +20,32 @@
     <ProjectReference Include="..\..\src\models\Sdcb.SimdPaddleOCR.Models.ChineseV6Tiny\Sdcb.SimdPaddleOCR.Models.ChineseV6Tiny.csproj" />
     <ProjectReference Include="..\..\src\models\Sdcb.SimdPaddleOCR.Models.ChineseV6Small\Sdcb.SimdPaddleOCR.Models.ChineseV6Small.csproj" />
     <ProjectReference Include="..\..\src\models\Sdcb.SimdPaddleOCR.Models.ChineseV6Medium\Sdcb.SimdPaddleOCR.Models.ChineseV6Medium.csproj" />
-    <PackageReference Include="Sdcb.SimdCodecs" Version="2.0.0" />
+    <PackageReference Include="Sdcb.SimdCodecs" Version="2.1.0" />
+    <PackageReference Include="Sdcb.SimdPaddleOCR.Models.DocumentOrientation" Version="1.0.0" />
+    <PackageReference Include="Sdcb.SimdPaddleOCR.Models.TableClassification" Version="$(SdcbSimdPaddleOCRModelsV3Version)" />
+    <PackageReference Include="Sdcb.SimdPaddleOCR.Models.TableStructure" Version="$(SdcbSimdPaddleOCRModelsV3Version)" />
+    <PackageReference Include="Sdcb.SimdPaddleOCR.Models.SealDetection" Version="$(SdcbSimdPaddleOCRModelsV3Version)" />
+    <PackageReference Include="Sdcb.SimdPaddleOCR.Models.DocumentUnwarping" Version="$(SdcbSimdPaddleOCRModelsV3Version)" />
+    <PackageReference Include="Sdcb.SimdPaddleOCR.Models.DocLayoutV3" Version="$(SdcbSimdPaddleOCRModelsV3Version)" />
+    <PackageReference Include="Sdcb.SimdPaddleOCR.Models.DocLayoutV4" Version="$(SdcbSimdPaddleOCRModelsV3Version)" />
+    <PackageReference Include="Sdcb.SimdPaddleOCR.Models.ArabicV5" Version="$(SdcbSimdPaddleOCRModelsV3Version)" />
+    <PackageReference Include="Sdcb.SimdPaddleOCR.Models.CyrillicV5" Version="$(SdcbSimdPaddleOCRModelsV3Version)" />
+    <PackageReference Include="Sdcb.SimdPaddleOCR.Models.DevanagariV5" Version="$(SdcbSimdPaddleOCRModelsV3Version)" />
+    <PackageReference Include="Sdcb.SimdPaddleOCR.Models.EastSlavicV5" Version="$(SdcbSimdPaddleOCRModelsV3Version)" />
+    <PackageReference Include="Sdcb.SimdPaddleOCR.Models.EnglishV5" Version="$(SdcbSimdPaddleOCRModelsV3Version)" />
+    <PackageReference Include="Sdcb.SimdPaddleOCR.Models.GreekV5" Version="$(SdcbSimdPaddleOCRModelsV3Version)" />
+    <PackageReference Include="Sdcb.SimdPaddleOCR.Models.KoreanV5" Version="$(SdcbSimdPaddleOCRModelsV3Version)" />
+    <PackageReference Include="Sdcb.SimdPaddleOCR.Models.LatinV5" Version="$(SdcbSimdPaddleOCRModelsV3Version)" />
+    <PackageReference Include="Sdcb.SimdPaddleOCR.Models.TamilV5" Version="$(SdcbSimdPaddleOCRModelsV3Version)" />
+    <PackageReference Include="Sdcb.SimdPaddleOCR.Models.TeluguV5" Version="$(SdcbSimdPaddleOCRModelsV3Version)" />
+    <PackageReference Include="Sdcb.SimdPaddleOCR.Models.ThaiV5" Version="$(SdcbSimdPaddleOCRModelsV3Version)" />
   </ItemGroup>
+  <PropertyGroup Condition="'$(UseNs20Library)' == 'true'">
+    <DefineConstants>$(DefineConstants);NS20_LIBRARY</DefineConstants>
+  </PropertyGroup>
   <ItemGroup Condition="'$(UseNs20Library)' == 'true'">
+    <!-- the ns2.0 library has no GPU backends; VkProf (vkprof / vkdiff) uses the SimdOnnx Vulkan types -->
+    <Compile Remove="VkProf.cs" />
     <!-- SetTargetFramework does not flow ns2.0 PackageReferences into the net10 host deps.json. -->
     <PackageReference Include="Microsoft.Bcl.Numerics" Version="10.0.11" />
   </ItemGroup>

@@ -21,8 +21,13 @@ internal sealed class GpuOcrSession : IOcrSession, IBatchedCtcSession
     private interface IExec : IDisposable
     {
         Span<float> Input { get; }
+        int InputCount { get; }
+        Span<float> GetInput(int index);
         ReadOnlySpan<float> Output { get; }
         int[] OutputShape { get; }
+        int OutputCount { get; }
+        ReadOnlySpan<float> GetOutput(int index);
+        int[] GetOutputShape(int index);
         /// <summary>False when the session's borrowed buffers were regrown (recreate it).</summary>
         bool Current { get; }
         void Run();
@@ -34,8 +39,13 @@ internal sealed class GpuOcrSession : IOcrSession, IBatchedCtcSession
     {
         internal VkInferenceSession Session => s;
         public Span<float> Input => s.Input;
+        public int InputCount => s.InputCount;
+        public Span<float> GetInput(int index) => s.GetInput(index);
         public ReadOnlySpan<float> Output => s.Output;
         public int[] OutputShape => s.OutputShape;
+        public int OutputCount => s.OutputCount;
+        public ReadOnlySpan<float> GetOutput(int index) => s.GetOutput(index);
+        public int[] GetOutputShape(int index) => s.GetOutputShape(index);
         public bool Current => !s.IsStale;
         public void Run() => s.Run();
         public void Submit() => s.Submit();
@@ -43,11 +53,34 @@ internal sealed class GpuOcrSession : IOcrSession, IBatchedCtcSession
         public void Dispose() => s.Dispose();
     }
 
+    /// <summary>A Metal batch run image by image (see <see cref="RunMetalSplit"/>): outputs concatenated.</summary>
+    private sealed class SplitExec(float[] output, int length, int[] shape) : IExec
+    {
+        public Span<float> Input => throw new NotSupportedException();
+        public int InputCount => 1;
+        public Span<float> GetInput(int index) => index == 0 ? throw new NotSupportedException() : throw new ArgumentOutOfRangeException(nameof(index));
+        public ReadOnlySpan<float> Output => output.AsSpan(0, length);
+        public int[] OutputShape => shape;
+        public int OutputCount => 1;   // split batches are only taken for single-output graphs
+        public ReadOnlySpan<float> GetOutput(int index) => index == 0 ? Output : throw new ArgumentOutOfRangeException(nameof(index));
+        public int[] GetOutputShape(int index) => index == 0 ? shape : throw new ArgumentOutOfRangeException(nameof(index));
+        public bool Current => true;
+        public void Run() { }
+        public void Submit() { }
+        public void Wait() { }
+        public void Dispose() { }
+    }
+
     private sealed class MtlExec(MtlInferenceSession s) : IExec
     {
         public Span<float> Input => s.Input;
+        public int InputCount => s.InputCount;
+        public Span<float> GetInput(int index) => s.GetInput(index);
         public ReadOnlySpan<float> Output => s.Output;
         public int[] OutputShape => s.OutputShape;
+        public int OutputCount => s.OutputCount;
+        public ReadOnlySpan<float> GetOutput(int index) => s.GetOutput(index);
+        public int[] GetOutputShape(int index) => s.GetOutputShape(index);
         public bool Current => true;
         public void Run() => s.Run();
         public void Submit() => s.Run();
@@ -55,10 +88,13 @@ internal sealed class GpuOcrSession : IOcrSession, IBatchedCtcSession
         public void Dispose() => s.Dispose();
     }
 
-    // recent shape × variant sessions (REC widths cycle within an image); on Vulkan they share one
-    // grow-only arena / staging set, so each costs only a command buffer
+    // recent shape × variant sessions (REC widths cycle within an image); they share one grow-only
+    // arena (Vulkan: plus staging), so each costs only its dispatch list and host I/O windows. Metal
+    // sessions keep host-side input copies (several MB for det), so cap them tighter.
     private const int MaxExecs = 96;
+    private const int MaxMetalExecs = 16;
     private VkBufferPool? _vkBuffers;
+    private MtlArena? _mtlArena;
     private const int MaxDeviceLosses = 3;
     private int _deviceLosses;
     private CpuOcrSession? _lostCpu;   // finished the call that hit the last device loss
@@ -120,6 +156,13 @@ internal sealed class GpuOcrSession : IOcrSession, IBatchedCtcSession
                         int[] a = e.OutputShape;
                         return new([.. a.AsSpan()[..^1], head.Columns]);
                     }
+            if (_metal && _shape.Length == 4 && _shape[0] > 1)
+                try
+                {
+                    int[] o = MetalBackend.Default.OutputShape(_compiled.Model.Onnx, [1, .. _shape.AsSpan(1)], OptionsFor(Kind.Full, _shape));
+                    return new([_shape[0], .. o.AsSpan(1)]);
+                }
+                catch (Exception ex) { return Fallback(ex).OutputShape; }
             try { return new(Exec(Kind.Full).OutputShape); }
             catch (Exception ex) { return Fallback(ex).OutputShape; }
         }
@@ -152,6 +195,10 @@ internal sealed class GpuOcrSession : IOcrSession, IBatchedCtcSession
     public void Reshape(ReadOnlySpan<int> inputShape)
     {
         if (_disposed) throw new ObjectDisposedException(nameof(GpuOcrSession));
+        _lastFull = null;
+        _lastLost = null;
+        _stagedFull = null;
+        _stagedCpu = null;
         if (_cpu is not null)
         {
             _cpu.Reshape(inputShape);
@@ -168,11 +215,121 @@ internal sealed class GpuOcrSession : IOcrSession, IBatchedCtcSession
         Warm([_shape], PlanForCtcProjection && _compiled.Ctc is not null ? Kind.Ctc : Kind.Full);
     }
 
-    public ReadOnlySpan<float> RunInternal(ReadOnlySpan<float> input)
+    // what the last RunInternal ran, for its other outputs: the GPU exec, or the CPU session that
+    // finished that one call after a device loss
+    private IExec? _lastFull;
+    private CpuOcrSession? _lastLost;
+    // V4 先写三个输入再运行。直到本轮结束前不得重新取执行器，否则设备重建可能释放调用者仍持有的映射。
+    private IExec? _stagedFull;
+    private CpuOcrSession? _stagedCpu;
+
+    public ReadOnlySpan<float> RunInternal(ReadOnlySpan<float> input) => RunInternal(input, 0);
+
+    public ReadOnlySpan<float> RunInternal(ReadOnlySpan<float> input, int inputIndex)
     {
-        if (_cpu is not null) return _cpu.RunInternal(input);
-        try { return Run(Kind.Full, input).Output; }
-        catch (Exception ex) { return Fallback(ex).RunInternal(input); }
+        if (_cpu is not null) return _cpu.RunInternal(input, inputIndex);
+        _lastFull = null;
+        _lastLost = null;
+        if (_stagedCpu is { } staged)
+        {
+            _stagedCpu = null;
+            _lastLost = staged;
+            return staged.RunInternal(input, inputIndex);
+        }
+        float[][]? extras = null;
+        try
+        {
+            // inside the try: this may be the first compile of the shape (Metal does not prefetch)
+            extras = CaptureInputs(inputIndex);
+            return (_lastFull = Run(Kind.Full, input, inputIndex)).Output;
+        }
+        catch (Exception ex)
+        {
+            // the caller may have written the input into the exec's staging window (GetInput), which
+            // the fallback frees: keep a host copy first
+            float[] replay = input.ToArray();
+            CpuOcrSession cpu = Fallback(ex);
+            ReplayInputs(cpu, extras, inputIndex);
+            ReadOnlySpan<float> output = cpu.RunInternal(replay, inputIndex);
+            if (!ReferenceEquals(cpu, _cpu)) _lastLost = cpu;
+            return output;
+        }
+        finally { _stagedFull = null; }
+    }
+
+    public int InputCount
+    {
+        get
+        {
+            if (_cpu is not null) return _cpu.InputCount;
+            try { return Exec(Kind.Full).InputCount; }
+            catch (Exception ex) { return Fallback(ex).InputCount; }
+        }
+    }
+
+    public string GetInputName(int index) => _compiled.InputNames[index];
+
+    public Span<float> GetInput(int index)
+    {
+        if (_cpu is not null) return _cpu.GetInput(index);
+        if (_stagedCpu is { } staged) return staged.GetInput(index);
+        if (_stagedFull is null)
+        {
+            try { _stagedFull = Exec(Kind.Full); }
+            catch (Exception ex)
+            {
+                var cpu = Fallback(ex);
+                if (!ReferenceEquals(cpu, _cpu)) _stagedCpu = cpu;
+                return cpu.GetInput(index);
+            }
+        }
+        return _stagedFull.GetInput(index);
+    }
+
+    /// <summary>Host copies of the graph inputs other than <paramref name="inputIndex"/>, replayed when a
+    /// GPU run falls back to the CPU (they were written into device staging buffers).</summary>
+    private float[][]? CaptureInputs(int inputIndex)
+    {
+        if (_compiled.InputNames.Count == 1) return null;
+        IExec e = _stagedFull ?? Exec(Kind.Full);
+        if (e.InputCount == 1) return null;
+        // only the other inputs: the run input is replayed from the caller's span, and reading it back out of the
+        // (write-combined) staging window costs a quarter second for an 800 x 800 image
+        float[][] extras = new float[e.InputCount][];
+        for (int k = 0; k < extras.Length; k++) extras[k] = k == inputIndex ? [] : e.GetInput(k).ToArray();
+        return extras;
+    }
+
+    private static void ReplayInputs(CpuOcrSession cpu, float[][]? extras, int inputIndex)
+    {
+        if (extras is null) return;
+        for (int k = 0; k < extras.Length; k++)
+            if (k != inputIndex) extras[k].CopyTo(cpu.GetInput(k));
+    }
+
+    public int OutputCount
+    {
+        get
+        {
+            if (_cpu is not null) return _cpu.OutputCount;
+            try { return Exec(Kind.Full).OutputCount; }
+            catch (Exception ex) { return Fallback(ex).OutputCount; }
+        }
+    }
+
+    public ReadOnlySpan<float> GetOutput(int index) =>
+        _cpu is not null ? _cpu.GetOutput(index)
+        : _lastLost is { } lost ? lost.GetOutput(index)
+        : _lastFull is { } e ? e.GetOutput(index)
+        : throw new InvalidOperationException("Run the session first.");
+
+    public TensorShape GetOutputShape(int index)
+    {
+        if (_cpu is not null) return _cpu.GetOutputShape(index);
+        if (_lastLost is { } lost) return lost.GetOutputShape(index);
+        if (_lastFull is { } last) return new(last.GetOutputShape(index));
+        try { return new(Exec(Kind.Full).GetOutputShape(index)); }
+        catch (Exception ex) { return Fallback(ex).GetOutputShape(index); }
     }
 
     internal bool TryRunCompactCtc(ReadOnlySpan<float> input, out int[] indices, out float[] scores, out int count)
@@ -180,7 +337,7 @@ internal sealed class GpuOcrSession : IOcrSession, IBatchedCtcSession
         indices = []; scores = []; count = 0;
         if (_cpu is not null || _metal) return false;
         IExec exec;
-        try { exec = Run(Kind.Compact, input); }
+        try { exec = Run(Kind.Compact, input, 0); }
         catch (Exception ex) { Fallback(ex); return false; }
         var packed = exec.Output;
         if (packed.Length % 6 != 0) throw new InvalidOperationException("Invalid compact CTC output.");
@@ -197,7 +354,7 @@ internal sealed class GpuOcrSession : IOcrSession, IBatchedCtcSession
         operands = default;
         if (_compiled.ResolveHead(_shape) is not { } head || _compiled.Ctc is null) return false;
         IExec e;
-        try { e = Run(Kind.Ctc, input); }
+        try { e = Run(Kind.Ctc, input, 0); }
         catch (Exception ex) { return Fallback(ex).TryRunUntilCtcProjection(input, out operands); }
         int[] a = e.OutputShape;
         int rows = a[^2], inner = a[^1];
@@ -212,7 +369,7 @@ internal sealed class GpuOcrSession : IOcrSession, IBatchedCtcSession
         if (_cpu is not null) return _cpu.RunInternalSkipFinalSoftmax(input, out outputIsLogits);
         _compiled.ResolveHead(_shape);
         outputIsLogits = _compiled.Logits is not null;
-        try { return Run(outputIsLogits ? Kind.Logits : Kind.Full, input).Output; }
+        try { return Run(outputIsLogits ? Kind.Logits : Kind.Full, input, 0).Output; }
         catch (Exception ex) { return Fallback(ex).RunInternalSkipFinalSoftmax(input, out outputIsLogits); }
     }
 
@@ -251,10 +408,10 @@ internal sealed class GpuOcrSession : IOcrSession, IBatchedCtcSession
         {
             for (int u = 0; u < _units.Length; u++)
             {
-                // Vulkan: the compiled graph knows the shape (no session, and no Reshape: that would
+                // the compiled graph knows the shape (no session, and no Reshape: that would
                 // warm the full-output graph the batched path never runs)
-                if (_metal) Reshape(_units[u]);
-                int[] o = _metal ? Exec(Kind.Ctc).OutputShape : CtcOutputShape(_units[u]);
+                // Metal runs units image by image (RunManyMetal): resolve the single-image graph
+                int[] o = CtcOutputShape(_metal ? [1, .. _units[u].AsSpan(1)] : _units[u]);
                 if (o[^1] != h.Inner) return false;
                 rows[u] = o[^2];
             }
@@ -267,40 +424,72 @@ internal sealed class GpuOcrSession : IOcrSession, IBatchedCtcSession
         return true;
     }
 
-    private int[] CtcOutputShape(int[] shape) =>
-        _getVulkan().OutputShape(_compiled.Model.Onnx, shape, OptionsFor(Kind.Ctc, shape));
+    private int[] CtcOutputShape(int[] shape) => _metal
+        ? MetalBackend.Default.OutputShape(_compiled.Model.Onnx, shape, OptionsFor(Kind.Ctc, shape))
+        : _getVulkan().OutputShape(_compiled.Model.Onnx, shape, OptionsFor(Kind.Ctc, shape));
 
     // every unit of an image in one re-recorded, level-interleaved submission (in waves)
     private VkBatch? _runner;
+    private MtlBatch? _mtlRunner;
 
     public bool TryRunManyUntilCtcProjection(CtcUnitsReady onReady)
     {
         if (_cpu is not null || _ctcHead is null) return false;
-        if (!_metal) return RunManyVulkan(onReady);
-        int n = _units.Length, inner = _ctcHead.Inner;
+        return _metal ? RunManyMetal(onReady) : RunManyVulkan(onReady);
+    }
+
+    /// <summary>Every unit of an image in a few command buffers over one arena (<see cref="MtlBatch"/>):
+    /// the CPU head consumes the first wave while the device runs the rest.</summary>
+    private bool RunManyMetal(CtcUnitsReady onReady)
+    {
+        int n = _units.Length, inner = _ctcHead!.Inner;
         if (n == 0) return true;
-        int[] offsets = new int[n];
+        int[] offsets = new int[n], actLen = new int[n], subFirst;
         long[] inOff = new long[n + 1];
         float[] acts;
+        MtlBatch runner;
         try
         {
-            // exact activation layout up front: finished units are consumed while later ones still run
+            runner = _mtlRunner ??= MetalBackend.Default.CreateBatch();
+            runner.Clear();
+            int cut1 = n >= 6 ? (n + 3) / 4 : n, cut2 = n >= 6 ? (n + 1) / 2 : n;
             int total = 0;
+            subFirst = new int[n + 1];
             for (int u = 0; u < n; u++)
             {
                 long v = 1;
                 foreach (int d in _units[u]) v *= d;
                 inOff[u + 1] = inOff[u] + v;
-                Reshape(_units[u]);
-                long o = 1;
-                foreach (int d in Exec(Kind.Ctc).OutputShape) o *= d;
+                // a unit of b lines runs as b single-image sub-units (outputs concatenate along the batch)
+                int b = _units[u][0];
+                int[] one = [1, .. _units[u].AsSpan(1)];
+                CompileOptions opt = OptionsFor(Kind.Ctc, one);
+                subFirst[u] = runner.Count;
+                long o = 0;
+                for (int i = 0; i < b; i++)
+                {
+                    int su = runner.Add(_compiled.Model.Onnx, one, opt);
+                    long os = 1;
+                    foreach (int d in runner.OutputShape(su)) os *= d;
+                    o += os;
+                }
                 if (o % inner != 0) return false;
+                actLen[u] = (int)o;
                 offsets[u] = total;
                 total = checked(total + (int)o);
+                if (u + 1 == cut1 || u + 1 == cut2) runner.EndWave();
             }
-            // reused across calls: the caller consumes the activations before this session runs again
+            subFirst[n] = runner.Count;
+            for (int u = 0; u < n; u++)
+            {
+                int b = subFirst[u + 1] - subFirst[u];
+                int per = (int)((inOff[u + 1] - inOff[u]) / b);
+                for (int i = 0; i < b; i++)
+                    _unitInput.AsSpan((int)inOff[u] + i * per, per).CopyTo(runner.Input(subFirst[u] + i));
+            }
             if (_unitActs.Length < total) _unitActs = new float[total];
             acts = _unitActs;
+            runner.Submit();
         }
         catch (Exception ex)
         {
@@ -308,9 +497,6 @@ internal sealed class GpuOcrSession : IOcrSession, IBatchedCtcSession
             return false;
         }
 
-        // The caller's CPU head (MatMul + ArgMax) is slower per unit than the device: it runs on the
-        // thread pool and takes every unit finished so far in one call (larger calls parallelize
-        // better), while this thread keeps the device busy with the next units.
         int done = 0;
         bool stop = false;
         object gate = new();
@@ -333,17 +519,23 @@ internal sealed class GpuOcrSession : IOcrSession, IBatchedCtcSession
         bool deviceOk = true;
         try
         {
-            for (int u = 0; u < n && !consumer.IsCompleted; u++)
+            int u = 0;
+            for (int w = 0; w < runner.Waves && !consumer.IsCompleted; w++)
             {
-                Reshape(_units[u]);
-                IExec e = Exec(Kind.Ctc);
-                _unitInput.AsSpan((int)inOff[u], (int)(inOff[u + 1] - inOff[u])).CopyTo(e.Input);
-                e.Submit();
-                e.Wait();
-                e.Output.CopyTo(acts.AsSpan(offsets[u]));
+                runner.Wait(w);
+                for (; u < n && runner.WaveOf(subFirst[u]) == w; u++)
+                {
+                    int at = offsets[u];
+                    for (int su = subFirst[u]; su < subFirst[u + 1]; su++)
+                    {
+                        ReadOnlySpan<float> o = runner.Output(su);
+                        o.CopyTo(acts.AsSpan(at));
+                        at += o.Length;
+                    }
+                }
                 lock (gate)
                 {
-                    done = u + 1;
+                    done = u;
                     Monitor.Pulse(gate);
                 }
             }
@@ -361,8 +553,8 @@ internal sealed class GpuOcrSession : IOcrSession, IBatchedCtcSession
                 Monitor.Pulse(gate);
             }
         }
-        // consumer exceptions propagate (not a device fault)
         bool ok = consumer.GetAwaiter().GetResult();
+        try { runner.WaitAll(); } catch { /* reported above */ }
         return deviceOk && ok;
     }
 
@@ -476,15 +668,53 @@ internal sealed class GpuOcrSession : IOcrSession, IBatchedCtcSession
     public void NoteProfile(string operation, long started) =>
         EngineProfiler.Record(operation, System.Diagnostics.Stopwatch.GetTimestamp() - started);
 
-    private IExec Run(Kind kind, ReadOnlySpan<float> input)
+    private IExec Run(Kind kind, ReadOnlySpan<float> input, int inputIndex)
     {
-        if (input.Length != _volume) throw new ArgumentException("Input buffer size mismatch.", nameof(input));
-        IExec e = Exec(kind);
-        input.CopyTo(e.Input);
+        if (inputIndex == 0 && input.Length != _volume) throw new ArgumentException("Input buffer size mismatch.", nameof(input));
+        if (inputIndex == 0 && _metal && _shape.Length == 4 && _shape[0] > 1 && _compiled.Model.Onnx.Graph.Outputs.Count == 1) return RunMetalSplit(kind, input);
+        IExec e = kind == Kind.Full && _stagedFull != null ? _stagedFull : Exec(kind);
+        if (_stagedFull != null && _vkBuffers?.Backend.IsLost == true)
+            throw new VkDeviceLostException("Vulkan lost during input staging");
+        Span<float> target = e.GetInput(inputIndex);
+        if (input.Length != target.Length) throw new ArgumentException("Input buffer size mismatch.", nameof(input));
+        // callers that wrote into GetInput pass that window back: copying it onto itself would read the
+        // whole write-combined staging buffer back
+        if (!System.Runtime.CompilerServices.Unsafe.AreSame(
+                ref System.Runtime.InteropServices.MemoryMarshal.GetReference(input),
+                ref System.Runtime.InteropServices.MemoryMarshal.GetReference(target)))
+            input.CopyTo(target);
         long t0 = EngineProfiler.Enabled ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
         e.Run();
         if (EngineProfiler.Enabled) EngineProfiler.Record(_metal ? "MetalRun" : "VulkanRun", System.Diagnostics.Stopwatch.GetTimestamp() - t0);
         return e;
+    }
+
+    private float[] _splitOut = [];
+
+    /// <summary>
+    /// Metal runs a batch as single-image units of one interleaved submission: its batched graphs would
+    /// dispatch every spatial kernel once per image anyway, and the interleaved units overlap on the device.
+    /// The models are per-sample, so the outputs concatenate along the batch.
+    /// </summary>
+    private IExec RunMetalSplit(Kind kind, ReadOnlySpan<float> input)
+    {
+        int n = _shape[0];
+        int[] one = [1, .. _shape.AsSpan(1)];
+        int per = _volume / n;
+        MtlBatch runner = _mtlRunner ??= MetalBackend.Default.CreateBatch();
+        runner.Clear();
+        CompileOptions opt = OptionsFor(kind, one);
+        for (int i = 0; i < n; i++) runner.Add(_compiled.Model.Onnx, one, opt);
+        for (int i = 0; i < n; i++) input.Slice(i * per, per).CopyTo(runner.Input(i));
+        long t0 = EngineProfiler.Enabled ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
+        runner.Submit();
+        runner.Wait(0);
+        if (EngineProfiler.Enabled) EngineProfiler.Record("MetalRun", System.Diagnostics.Stopwatch.GetTimestamp() - t0);
+        int outPer = runner.Output(0).Length;
+        if (_splitOut.Length < n * outPer) _splitOut = new float[n * outPer];
+        for (int i = 0; i < n; i++) runner.Output(i).CopyTo(_splitOut.AsSpan(i * outPer));
+        int[] o1 = runner.OutputShape(0);
+        return new SplitExec(_splitOut, n * outPer, [n, .. o1.AsSpan(1)]);
     }
 
     /// <summary>The live exec of <paramref name="kind"/> at the current shape, without compiling one.</summary>
@@ -496,8 +726,12 @@ internal sealed class GpuOcrSession : IOcrSession, IBatchedCtcSession
         return null;
     }
 
+    /// <summary>Tests: called before every exec lookup; a returned exception is thrown as a GPU failure.</summary>
+    internal Func<Exception?>? FaultInjection { get; set; }
+
     private IExec Exec(Kind kind)
     {
+        if (FaultInjection?.Invoke() is { } fault) throw fault;
         VkBackend? backend = _metal ? null : _vkBuffers is { Backend.IsLost: false } pool ? pool.Backend : _getVulkan();
         if (_vkBuffers is not null && !ReferenceEquals(_vkBuffers.Backend, backend))
             ReleaseGpuResources();
@@ -517,11 +751,13 @@ internal sealed class GpuOcrSession : IOcrSession, IBatchedCtcSession
             }
         CompileOptions opt = OptionsFor(kind, _shape);
         IExec exec = backend is null
-            ? new MtlExec(MetalBackend.Default.NewSession(_compiled.Model.Onnx, _shape, opt))
+            ? new MtlExec(MetalBackend.Default.NewSession(_compiled.Model.Onnx, _shape, opt,
+                _mtlArena ??= MetalBackend.Default.CreateArena()))
             : new VkExec(backend.NewSession(_compiled.Model.Onnx, _shape, opt,
                 _vkBuffers ??= backend.CreateBufferPool()));
         _execs.Add((key, exec));
-        if (_execs.Count > MaxExecs)
+        int maxExecs = _metal ? MaxMetalExecs : MaxExecs;
+        while (_execs.Count > maxExecs)
         {
             _execs[0].exec.Dispose();
             _execs.RemoveAt(0);
@@ -531,10 +767,11 @@ internal sealed class GpuOcrSession : IOcrSession, IBatchedCtcSession
 
     private string? LogitsName() => _compiled.Logits?.Options.OutputName;
 
-    private CompileOptions OptionsFor(Kind kind, int[] shape) => CompiledModel.Options with
+    private CompileOptions OptionsFor(Kind kind, int[] shape) => _compiled.Options with
     {
         // vec4 maxpool / depthwise on every device, as the pre-engine OCR backend ran them
         Vec4Eltwise = true,
+        ExactStorage = _compiled.ExactStorage,
         Extensions = kind == Kind.Compact ? GpuCompactHead.Extensions : null,
         OutputName = kind switch
         {
@@ -580,6 +817,9 @@ internal sealed class GpuOcrSession : IOcrSession, IBatchedCtcSession
     {
         if (_cpu is null)
         {
+            // SIMD_OCR_FALLBACK_TRACE=1: where the GPU path failed (CI diagnostics)
+            if (Environment.GetEnvironmentVariable("SIMD_OCR_FALLBACK_TRACE") == "1")
+                Console.Error.WriteLine(ex.ToString());
             var cpu = new CpuOcrSession(_compiled) { PlanForCtcProjection = PlanForCtcProjection, IntraOpThreads = _threads };
             if (_shape.Length != 0)
             {
@@ -608,6 +848,13 @@ internal sealed class GpuOcrSession : IOcrSession, IBatchedCtcSession
             try { e.Dispose(); } catch { /* device may be lost */ }
         _execs.Clear();
         try { _runner?.Dispose(); } catch { /* device may be lost */ }
+        try { _mtlRunner?.Dispose(); } catch { /* device may be lost */ }
+        try { _mtlArena?.Dispose(); } catch { /* device may be lost */ }
+        _mtlRunner = null;
+        _mtlArena = null;
+        _lastFull = null;
+        _stagedFull = null;
+        _stagedCpu = null;
         _runner = null;
         try { _vkBuffers?.Dispose(); } catch { /* device may be lost */ }
         _vkBuffers = null;

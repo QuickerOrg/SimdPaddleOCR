@@ -42,7 +42,7 @@ public class CtcProjectionScoreTests
         ];
         for (int i = 0; i < crops.Length; i++)
         {
-            var line = recognizer.Recognize(crops[i], Width, Height, returnCtcAlignment: true);
+            var line = recognizer.Recognize(crops[i], Width, Height, options: new() { ReturnCtcAlignment = true });
             CheckLine(line, expected[i], commonShift);
         }
 
@@ -51,9 +51,46 @@ public class CtcProjectionScoreTests
         var batch = new PaddleOcrRecognitionResult[crops.Length];
         recognizer.RecognizeBatch(buffer, [0, size, 2 * size], [size, size, size],
             [Width, Width, Width], [Height, Height, Height], [0, 1, 2], Width,
-            batch, intraOpThreads: 2, returnCtcAlignment: true);
+            batch, intraOpThreads: 2, request: new CtcDecodeRequest(true, null));
         for (int i = 0; i < batch.Length; i++)
             CheckLine(batch[i], expected[i], commonShift);
+    }
+
+#pragma warning disable CS0618 // the 2.x bool overloads are obsolete but must keep working
+    [Fact]
+    public void ObsoleteBoolOverloadMatchesRunOptions()
+    {
+        using Stream fixture = typeof(CtcProjectionScoreTests).Assembly.GetManifestResourceStream(
+            "Sdcb.SimdPaddleOCR.UnitTests.Fixtures.FusedCtcScore.onnx.gz")!;
+        using var onnx = new GZipStream(fixture, CompressionMode.Decompress);
+        string dictionary = string.Join("\n", Enumerable.Repeat("A", Classes - 2));
+        using var recognizer = new PaddleOcrRecognizer(onnx, Encoding.UTF8.GetBytes(dictionary),
+            new PaddleOcrRecognizerOptions { TargetWidth = Width, AdaptiveWidth = false, Backend = OcrBackend.Cpu });
+        byte[] crop = Crop([1, 1, 0, 1, 1, 0, 1, 1], 0);
+
+        var expected = recognizer.Recognize(crop, Width, Height, options: new() { ReturnCtcAlignment = true });
+        var aligned = recognizer.Recognize(crop, Width, Height, returnCtcAlignment: true);
+        Assert.Equal(expected.Text, aligned.Text);
+        Assert.Equal(expected.Score, aligned.Score);
+        Assert.NotNull(aligned.CtcSpans);
+        Assert.Equal(expected.CtcSpans!.Select(s => (s.StartColumn, s.EndColumn)), aligned.CtcSpans!.Select(s => (s.StartColumn, s.EndColumn)));
+
+        var plain = recognizer.Recognize(crop, Width, Height, false);
+        Assert.Equal(expected.Text, plain.Text);
+        Assert.Null(plain.CtcSpans);
+    }
+#pragma warning restore CS0618
+
+    /// <summary>The 2.x signatures stay binary compatible: same parameter list, marked obsolete.</summary>
+    [Fact]
+    public void ObsoleteBoolOverloadsKeepTheirSignatures()
+    {
+        Type[] sig = [typeof(ReadOnlySpan<byte>), typeof(int), typeof(int), typeof(bool), typeof(int), typeof(ImagePixelFormat)];
+        foreach (var m in new[] { typeof(PaddleOcrAll).GetMethod("Run", sig), typeof(PaddleOcrRecognizer).GetMethod("Recognize", sig) })
+        {
+            Assert.NotNull(m);
+            Assert.NotNull(m!.GetCustomAttributes(typeof(ObsoleteAttribute), false).SingleOrDefault());
+        }
     }
 
     private static byte[] Crop(int[] classes, int commonShift)

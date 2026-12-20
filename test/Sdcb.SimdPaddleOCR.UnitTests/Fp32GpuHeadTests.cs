@@ -26,7 +26,7 @@ public class Fp32GpuHeadTests
         builder.Output(builder.Node("Softmax",[z],"probabilities",("axis",2)));var model=builder.Build();
         foreach(string mode in new[]{"baseline","fp16-control","fp32"})
         {
-            using var session=backend.NewSession(model,shape,OnnxSharp.CompiledModel.Options with{Extensions=GpuCompactHead.ForKernel(mode)});
+            using var session=backend.NewSession(model,shape,OnnxSharp.CompiledModel.DefaultOptions with{Extensions=GpuCompactHead.ForKernel(mode)});
             session.Input.Clear();session.Run();
             Assert.True(session.F16);int[] ids=new int[steps];float[] scores=new float[steps];GpuCompactHead.Unpack(session.Output,ids,scores);
             int expected=mode=="fp32"?c-1:0;Assert.All(ids,id=>Assert.Equal(expected,id));

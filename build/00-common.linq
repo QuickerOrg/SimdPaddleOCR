@@ -28,10 +28,10 @@ static void Run(string exe, string args, Encoding encoding) => Util.Cmd(exe, arg
 // SimdPaddleOCR package can depend on ModelProvider 1.0.0.
 static ProjectVersion[] Projects =
 {
-	new("Sdcb.SimdPaddleOCR", "2.0.0"),
+	new("Sdcb.SimdPaddleOCR", "3.0.0"),
 	new("Sdcb.SimdPaddleOCR.ModelProvider", "1.0.0"),
 	new("Sdcb.SimdPaddleOCR.Models.TextLineOrientation", "1.0.0"),
-	new("Sdcb.SimdPaddleOCR.Models.ChineseV6Tiny", "1.0.0"),
+	new("Sdcb.SimdPaddleOCR.Models.ChineseV6Tiny", "1.0.1"),
 	new("Sdcb.SimdPaddleOCR.Models.ChineseV6Small", "1.0.0"),
 	new("Sdcb.SimdPaddleOCR.Models.ChineseV6Medium", "1.0.0"),
 };

@@ -4,6 +4,9 @@
     <AssemblyName>Sdcb.SimdPaddleOCR</AssemblyName>
     <RootNamespace>Sdcb.SimdPaddleOCR</RootNamespace>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <!-- ship the XML docs in the package; members without docs (mostly V6 records) are not warned about -->
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <NoWarn>$(NoWarn);CS1591</NoWarn>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
     <PackageLicenseExpression>Apache-2.0</PackageLicenseExpression>
@@ -20,7 +23,6 @@
   </ItemGroup>
   <!-- the engine, compiled in as internal types (adds its ns2.0 polyfill packages too) -->
   <Import Project="$(SimdOnnxRoot)src\Sdcb.SimdOnnx\Sdcb.SimdOnnx.Sources.props" />
-  <Import Project="../../quicker/QuickerVulkanCompatibility.props" />
   <!-- ns2.0: CPU only (the engine's Vector<T> / scalar tiers). -->
   <ItemGroup Condition="'$(TargetFramework)' == 'netstandard2.0'">
     <Compile Remove="Backends/**/*.cs" />
@@ -30,10 +32,11 @@
     <Compile Remove="**/*PackedSimd.cs" />
     <Compile Remove="Kernels/Conv1x1.Int8Vnni.cs" />
   </ItemGroup>
-  <ItemGroup Condition="'$(TargetFramework)' == 'net10.0'">
-    <EmbeddedResource Include="Experimental/Shaders/*.spv" />
-  </ItemGroup>
   <ItemGroup>
     <Using Include="Sdcb.SimdPaddleOCR" />
+  </ItemGroup>
+  <Import Project="../../quicker/QuickerVulkanCompatibility.props" />
+  <ItemGroup Condition="'$(TargetFramework)' == 'net10.0'">
+    <EmbeddedResource Include="Experimental/Shaders/*.spv" />
   </ItemGroup>
 </Project>

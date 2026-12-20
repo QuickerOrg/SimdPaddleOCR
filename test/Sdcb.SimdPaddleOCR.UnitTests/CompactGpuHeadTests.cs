@@ -90,8 +90,8 @@ public class CompactGpuHeadTests
         using var stream = ChineseV6TinyModel.Recognition.OpenRead();
         using var model = Model.Load(stream);
         int[] shape = [batch, 3, 48, width];
-        var head = ModelHeads.FindSoftmaxHead(model.Onnx, shape, OnnxSharp.CompiledModel.Options)!;
-        var options = OnnxSharp.CompiledModel.Options with { Vec4Eltwise = true };
+        var head = ModelHeads.FindSoftmaxHead(model.Onnx, shape, OnnxSharp.CompiledModel.DefaultOptions)!;
+        var options = OnnxSharp.CompiledModel.DefaultOptions with { Vec4Eltwise = true };
         using var dense = backend.NewSession(model.Onnx, shape, options with { OutputName = head.LogitsName });
         using var compact = backend.NewSession(model.Onnx, shape, options with { Extensions = GpuCompactHead.ForKernel(kernel) });
         float[] input = Enumerable.Range(0, batch * 3 * 48 * width).Select(i => MathF.Sin(i * .037f)).ToArray();
