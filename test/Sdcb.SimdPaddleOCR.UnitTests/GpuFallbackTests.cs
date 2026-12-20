@@ -68,6 +68,26 @@ public class GpuFallbackTests
     }
 
     [Fact]
+    public void DeviceLoss_StagingAndRunUseTheSameCpuSession()
+    {
+        using CompiledModel compiled = Compile();
+        int attempts = 0;
+        using var s = new GpuOcrSession(compiled, metal: true)
+        {
+            FaultInjection = () => { attempts++; return new VkDeviceLostException("injected"); }
+        };
+        s.Reshape([2, 3, 4, 5]);
+        float[] expected = Fill(s);
+        Span<float> buffer = s.GetInput(0);
+        s.InputData.CopyTo(buffer);
+        s.InputData.Clear();
+        Assert.True(buffer.Overlaps(s.GetInput(0)));
+        AssertOutputs(s, s.RunInternal(buffer), expected);
+        Assert.Equal(1, attempts);
+        Assert.True(s.GpuAlive);
+    }
+
+    [Fact]
     public void Pool_ReturnRacingDispose_DisposesEverySession()
     {
         using CompiledModel compiled = Compile();

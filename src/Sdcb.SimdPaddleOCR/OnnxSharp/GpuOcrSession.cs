@@ -2,6 +2,7 @@
 using Sdcb.SimdOnnx.Backends.Metal;
 using Sdcb.SimdOnnx.Backends.Vulkan;
 using Sdcb.SimdOnnx.Engine;
+using Sdcb.SimdPaddleOCR.Experimental;
 
 namespace Sdcb.SimdPaddleOCR.OnnxSharp;
 
@@ -14,7 +15,7 @@ namespace Sdcb.SimdPaddleOCR.OnnxSharp;
 /// </summary>
 internal sealed class GpuOcrSession : IOcrSession, IBatchedCtcSession
 {
-    private enum Kind { Full, Ctc, Logits }
+    private enum Kind { Full, Ctc, Logits, Compact }
 
     /// <summary>One compiled shape + output variant on the device.</summary>
     private interface IExec : IDisposable
@@ -36,6 +37,7 @@ internal sealed class GpuOcrSession : IOcrSession, IBatchedCtcSession
 
     private sealed class VkExec(VkInferenceSession s) : IExec
     {
+        internal VkInferenceSession Session => s;
         public Span<float> Input => s.Input;
         public int InputCount => s.InputCount;
         public Span<float> GetInput(int index) => s.GetInput(index);
@@ -99,17 +101,38 @@ internal sealed class GpuOcrSession : IOcrSession, IBatchedCtcSession
 
     private readonly CompiledModel _compiled;
     private readonly bool _metal;
+    private readonly Func<VkBackend> _getVulkan;
     private readonly List<(string key, IExec exec)> _execs = [];
     private float[] _input = [];
     private int[] _shape = [];
     private int _volume, _highWater, _threads;
     private CpuOcrSession? _cpu;
+    private float[] _imageOutput = [];
     private bool _disposed;
 
-    internal GpuOcrSession(CompiledModel compiled, bool metal)
+    internal bool TryRunPreparedDet(ReadOnlySpan<byte> source, int width, int height, int stride,
+        int resizedWidth, int resizedHeight, ImagePixelFormat format, out ReadOnlySpan<float> output)
+    {
+        output = default;
+        if (_cpu is not null || _metal || !InputIsNhwc) return false;
+        try
+        {
+            if (Exec(Kind.Full) is not VkExec vk) return false;
+            int count = 1;
+            foreach (int d in vk.OutputShape) count = checked(count * d);
+            if (_imageOutput.Length < count) _imageOutput = new float[count];
+            if (!GpuExactDetResize.TryRunIntegrated(vk.Session, source, width, height, stride,
+                resizedWidth, resizedHeight, _imageOutput.AsSpan(0, count), PPOCRPreprocess.DetNormalization, format)) return false;
+            output = _imageOutput.AsSpan(0, count); return true;
+        }
+        catch (Exception error) { Fallback(error); return false; }
+    }
+
+    internal GpuOcrSession(CompiledModel compiled, bool metal, Func<VkBackend>? getVulkan = null)
     {
         _compiled = compiled;
         _metal = metal;
+        _getVulkan = getVulkan ?? (static () => VkBackend.Default);
         _threads = compiled.IntraOpThreads;
         if (compiled.DefaultInputShape is { } shape) Reshape(shape);
     }
@@ -127,7 +150,7 @@ internal sealed class GpuOcrSession : IOcrSession, IBatchedCtcSession
             // staging buffer (medium Vulkan, 4 workers: +40 MB peak working set).
             if (Cached(Kind.Full) is { } full) return new(full.OutputShape);
             if (_compiled.ResolveHead(_shape) is { } head)
-                foreach (Kind k in (ReadOnlySpan<Kind>)[Kind.Ctc, Kind.Logits])
+                foreach (Kind k in (ReadOnlySpan<Kind>)[Kind.Ctc, Kind.Logits, Kind.Compact])
                     if (Cached(k) is { } e)
                     {
                         int[] a = e.OutputShape;
@@ -157,7 +180,15 @@ internal sealed class GpuOcrSession : IOcrSession, IBatchedCtcSession
         }
     }
     public int HighWaterInputVolume => _highWater;
-    public bool PlanForCtcProjection { get; set; }
+    public bool PlanForCtcProjection
+    {
+        get => field;
+        set
+        {
+            field = value;
+            if (_cpu is not null) _cpu.PlanForCtcProjection = value;
+        }
+    }
     public bool GpuAlive => _cpu is null;
     public bool IsProfilingEnabled => EngineProfiler.Enabled;
 
@@ -166,6 +197,8 @@ internal sealed class GpuOcrSession : IOcrSession, IBatchedCtcSession
         if (_disposed) throw new ObjectDisposedException(nameof(GpuOcrSession));
         _lastFull = null;
         _lastLost = null;
+        _stagedFull = null;
+        _stagedCpu = null;
         if (_cpu is not null)
         {
             _cpu.Reshape(inputShape);
@@ -186,6 +219,9 @@ internal sealed class GpuOcrSession : IOcrSession, IBatchedCtcSession
     // finished that one call after a device loss
     private IExec? _lastFull;
     private CpuOcrSession? _lastLost;
+    // V4 先写三个输入再运行。直到本轮结束前不得重新取执行器，否则设备重建可能释放调用者仍持有的映射。
+    private IExec? _stagedFull;
+    private CpuOcrSession? _stagedCpu;
 
     public ReadOnlySpan<float> RunInternal(ReadOnlySpan<float> input) => RunInternal(input, 0);
 
@@ -194,6 +230,12 @@ internal sealed class GpuOcrSession : IOcrSession, IBatchedCtcSession
         if (_cpu is not null) return _cpu.RunInternal(input, inputIndex);
         _lastFull = null;
         _lastLost = null;
+        if (_stagedCpu is { } staged)
+        {
+            _stagedCpu = null;
+            _lastLost = staged;
+            return staged.RunInternal(input, inputIndex);
+        }
         float[][]? extras = null;
         try
         {
@@ -212,6 +254,7 @@ internal sealed class GpuOcrSession : IOcrSession, IBatchedCtcSession
             if (!ReferenceEquals(cpu, _cpu)) _lastLost = cpu;
             return output;
         }
+        finally { _stagedFull = null; }
     }
 
     public int InputCount
@@ -229,8 +272,18 @@ internal sealed class GpuOcrSession : IOcrSession, IBatchedCtcSession
     public Span<float> GetInput(int index)
     {
         if (_cpu is not null) return _cpu.GetInput(index);
-        try { return Exec(Kind.Full).GetInput(index); }
-        catch (Exception ex) { return Fallback(ex).GetInput(index); }
+        if (_stagedCpu is { } staged) return staged.GetInput(index);
+        if (_stagedFull is null)
+        {
+            try { _stagedFull = Exec(Kind.Full); }
+            catch (Exception ex)
+            {
+                var cpu = Fallback(ex);
+                if (!ReferenceEquals(cpu, _cpu)) _stagedCpu = cpu;
+                return cpu.GetInput(index);
+            }
+        }
+        return _stagedFull.GetInput(index);
     }
 
     /// <summary>Host copies of the graph inputs other than <paramref name="inputIndex"/>, replayed when a
@@ -238,7 +291,7 @@ internal sealed class GpuOcrSession : IOcrSession, IBatchedCtcSession
     private float[][]? CaptureInputs(int inputIndex)
     {
         if (_compiled.InputNames.Count == 1) return null;
-        IExec e = Exec(Kind.Full);
+        IExec e = _stagedFull ?? Exec(Kind.Full);
         if (e.InputCount == 1) return null;
         // only the other inputs: the run input is replayed from the caller's span, and reading it back out of the
         // (write-combined) staging window costs a quarter second for an 800 x 800 image
@@ -277,6 +330,22 @@ internal sealed class GpuOcrSession : IOcrSession, IBatchedCtcSession
         if (_lastFull is { } last) return new(last.GetOutputShape(index));
         try { return new(Exec(Kind.Full).GetOutputShape(index)); }
         catch (Exception ex) { return Fallback(ex).GetOutputShape(index); }
+    }
+
+    internal bool TryRunCompactCtc(ReadOnlySpan<float> input, out int[] indices, out float[] scores, out int count)
+    {
+        indices = []; scores = []; count = 0;
+        if (_cpu is not null || _metal) return false;
+        IExec exec;
+        try { exec = Run(Kind.Compact, input, 0); }
+        catch (Exception ex) { Fallback(ex); return false; }
+        var packed = exec.Output;
+        if (packed.Length % 6 != 0) throw new InvalidOperationException("Invalid compact CTC output.");
+        count = packed.Length / 6;
+        indices = PooledArrays.Rent<int>(count);
+        scores = PooledArrays.Rent<float>(count);
+        GpuCompactHead.Unpack(packed, indices.AsSpan(0, count), scores.AsSpan(0, count));
+        return true;
     }
 
     public bool TryRunUntilCtcProjection(ReadOnlySpan<float> input, out CtcProjectionOperands operands)
@@ -323,7 +392,7 @@ internal sealed class GpuOcrSession : IOcrSession, IBatchedCtcSession
         _units = [.. shapes.Select(x => x.ToArray())];
         if (_unitInput.Length < total) _unitInput = new float[checked((int)total)];
         if (_units.Length != 0 && _compiled.ResolveHead(_units[0]) is not null)
-            Warm(_units, Kind.Ctc);
+            Warm(_units, GpuCompactHead.Enabled ? Kind.Compact : Kind.Ctc);
         return _unitInput.AsSpan(0, (int)total);
     }
 
@@ -331,7 +400,7 @@ internal sealed class GpuOcrSession : IOcrSession, IBatchedCtcSession
     {
         rows = [];
         head = null!;
-        if (_units.Length == 0 || _compiled.ResolveHead(_units[0]) is not { } h) return false;
+        if (_cpu is not null || _units.Length == 0 || _compiled.ResolveHead(_units[0]) is not { } h) return false;
         // the model's projection itself (no per-session weight copy)
         head = _ctcHead ??= new CtcHead { Projection = h.Projection, MatMulIndex = -1 };
         rows = new int[_units.Length];
@@ -357,7 +426,7 @@ internal sealed class GpuOcrSession : IOcrSession, IBatchedCtcSession
 
     private int[] CtcOutputShape(int[] shape) => _metal
         ? MetalBackend.Default.OutputShape(_compiled.Model.Onnx, shape, OptionsFor(Kind.Ctc, shape))
-        : VkBackend.Default.OutputShape(_compiled.Model.Onnx, shape, OptionsFor(Kind.Ctc, shape));
+        : _getVulkan().OutputShape(_compiled.Model.Onnx, shape, OptionsFor(Kind.Ctc, shape));
 
     // every unit of an image in one re-recorded, level-interleaved submission (in waves)
     private VkBatch? _runner;
@@ -489,9 +558,11 @@ internal sealed class GpuOcrSession : IOcrSession, IBatchedCtcSession
         return deviceOk && ok;
     }
 
-    private bool RunManyVulkan(CtcUnitsReady onReady)
+    internal bool TryRunManyCompact(CtcUnitsReady onReady) => !_metal && _cpu is null && RunManyVulkan(onReady, true);
+
+    private bool RunManyVulkan(CtcUnitsReady onReady, bool compact = false)
     {
-        int n = _units.Length, inner = _ctcHead!.Inner;
+        int n = _units.Length;
         if (n == 0) return true;
         int[] offsets = new int[n], actLen = new int[n];
         long[] inOff = new long[n + 1];
@@ -499,7 +570,7 @@ internal sealed class GpuOcrSession : IOcrSession, IBatchedCtcSession
         VkBatch runner;
         try
         {
-            VkBackend be = VkBackend.Default;
+            VkBackend be = _getVulkan();
             // a batch made before a device loss is dead: the backend then hands out a new device
             if (_runner is null || !ReferenceEquals(_runner.Backend, be))
             {
@@ -516,14 +587,16 @@ internal sealed class GpuOcrSession : IOcrSession, IBatchedCtcSession
                 long v = 1;
                 foreach (int d in _units[u]) v *= d;
                 inOff[u + 1] = inOff[u] + v;
-                runner.Add(_compiled.Model.Onnx, _units[u], OptionsFor(Kind.Ctc, _units[u]));
+                int inner = compact ? 6 : _ctcHead!.Inner;
+                runner.Add(_compiled.Model.Onnx, _units[u], OptionsFor(compact ? Kind.Compact : Kind.Ctc, _units[u]));
                 long o = 1;
                 foreach (int d in runner.OutputShape(u)) o *= d;
                 if (o % inner != 0) return false;
                 actLen[u] = (int)o;
                 offsets[u] = total;
                 total = checked(total + (int)o);
-                if (u + 1 == cut1 || u + 1 == cut2) runner.EndWave();
+                if (!(compact && GpuCompactHead.SingleWave) && (u + 1 == cut1 || u + 1 == cut2))
+                    runner.EndWave();
             }
             for (int u = 0; u < n; u++)
                 _unitInput.AsSpan((int)inOff[u], (int)(inOff[u + 1] - inOff[u])).CopyTo(runner.Input(u));
@@ -599,7 +672,9 @@ internal sealed class GpuOcrSession : IOcrSession, IBatchedCtcSession
     {
         if (inputIndex == 0 && input.Length != _volume) throw new ArgumentException("Input buffer size mismatch.", nameof(input));
         if (inputIndex == 0 && _metal && _shape.Length == 4 && _shape[0] > 1 && _compiled.Model.Onnx.Graph.Outputs.Count == 1) return RunMetalSplit(kind, input);
-        IExec e = Exec(kind);
+        IExec e = kind == Kind.Full && _stagedFull != null ? _stagedFull : Exec(kind);
+        if (_stagedFull != null && _vkBuffers?.Backend.IsLost == true)
+            throw new VkDeviceLostException("Vulkan lost during input staging");
         Span<float> target = e.GetInput(inputIndex);
         if (input.Length != target.Length) throw new ArgumentException("Input buffer size mismatch.", nameof(input));
         // callers that wrote into GetInput pass that window back: copying it onto itself would read the
@@ -647,7 +722,7 @@ internal sealed class GpuOcrSession : IOcrSession, IBatchedCtcSession
     {
         string key = $"{kind}:{string.Join("x", _shape)}";
         foreach (var (k, e) in _execs)
-            if (k == key && e.Current) return e;
+            if (k == key && e.Current && _vkBuffers?.Backend.IsLost != true) return e;
         return null;
     }
 
@@ -657,6 +732,9 @@ internal sealed class GpuOcrSession : IOcrSession, IBatchedCtcSession
     private IExec Exec(Kind kind)
     {
         if (FaultInjection?.Invoke() is { } fault) throw fault;
+        VkBackend? backend = _metal ? null : _vkBuffers is { Backend.IsLost: false } pool ? pool.Backend : _getVulkan();
+        if (_vkBuffers is not null && !ReferenceEquals(_vkBuffers.Backend, backend))
+            ReleaseGpuResources();
         string key = $"{kind}:{string.Join("x", _shape)}";
         for (int i = 0; i < _execs.Count; i++)
             if (_execs[i].key == key)
@@ -672,11 +750,11 @@ internal sealed class GpuOcrSession : IOcrSession, IBatchedCtcSession
                 return hit.exec;
             }
         CompileOptions opt = OptionsFor(kind, _shape);
-        IExec exec = _metal
+        IExec exec = backend is null
             ? new MtlExec(MetalBackend.Default.NewSession(_compiled.Model.Onnx, _shape, opt,
                 _mtlArena ??= MetalBackend.Default.CreateArena()))
-            : new VkExec(VkBackend.Default.NewSession(_compiled.Model.Onnx, _shape, opt,
-                _vkBuffers ??= VkBackend.Default.CreateBufferPool()));
+            : new VkExec(backend.NewSession(_compiled.Model.Onnx, _shape, opt,
+                _vkBuffers ??= backend.CreateBufferPool()));
         _execs.Add((key, exec));
         int maxExecs = _metal ? MaxMetalExecs : MaxExecs;
         while (_execs.Count > maxExecs)
@@ -694,6 +772,7 @@ internal sealed class GpuOcrSession : IOcrSession, IBatchedCtcSession
         // vec4 maxpool / depthwise on every device, as the pre-engine OCR backend ran them
         Vec4Eltwise = true,
         ExactStorage = _compiled.ExactStorage,
+        Extensions = kind == Kind.Compact ? GpuCompactHead.Extensions : null,
         OutputName = kind switch
         {
             Kind.Ctc => _compiled.ResolveHead(shape)?.ActivationName,
@@ -717,8 +796,16 @@ internal sealed class GpuOcrSession : IOcrSession, IBatchedCtcSession
         CompileOptions[] opts = [.. cold.Select(sh => OptionsFor(kind, sh))];
         // background builds at below-normal priority (they fill the device waits instead of competing
         // with pre/post-processing); a later GraphFor of the same shape joins the build in flight
-        VkBackend be = VkBackend.Default;
-        for (int i = 0; i < cold.Count; i++) be.Prefetch(model, cold[i], opts[i]);
+        try
+        {
+            VkBackend be = _getVulkan();
+            for (int i = 0; i < cold.Count; i++) be.Prefetch(model, cold[i], opts[i]);
+        }
+        catch (Exception ex)
+        {
+            // If obtaining the device for prefetch fails, the next execution cannot rely on it.
+            Fallback(ex, allowDeviceRetry: false);
+        }
     }
 
     /// <summary>
@@ -726,11 +813,10 @@ internal sealed class GpuOcrSession : IOcrSession, IBatchedCtcSession
     /// Vulkan device loss: the backend re-creates its device, so only this call runs on the CPU
     /// (up to <see cref="MaxDeviceLosses"/> times per session).
     /// </summary>
-    private CpuOcrSession Fallback(Exception ex)
+    private CpuOcrSession Fallback(Exception ex, bool allowDeviceRetry = true)
     {
         if (_cpu is null)
         {
-            Console.Error.WriteLine($"SimdPaddleOCR: {(_metal ? "Metal" : "Vulkan")} failed ({ex.GetType().Name}: {ex.Message}), falling back to CPU");
             // SIMD_OCR_FALLBACK_TRACE=1: where the GPU path failed (CI diagnostics)
             if (Environment.GetEnvironmentVariable("SIMD_OCR_FALLBACK_TRACE") == "1")
                 Console.Error.WriteLine(ex.ToString());
@@ -740,21 +826,14 @@ internal sealed class GpuOcrSession : IOcrSession, IBatchedCtcSession
                 cpu.Reshape(_shape);
                 _input.AsSpan(0, _volume).CopyTo(cpu.InputData);
             }
-            foreach (var (_, e) in _execs)
-                try { e.Dispose(); } catch { /* device may be lost */ }
-            _execs.Clear();
-            _lastFull = null;
-            try { _runner?.Dispose(); } catch { /* lost device */ }
-            _runner = null;
-            try { _mtlRunner?.Dispose(); } catch { /* lost device */ }
-            _mtlRunner = null;
-            try { _mtlArena?.Dispose(); } catch { /* lost device */ }
-            _mtlArena = null;
-            if (ex is VkDeviceLostException && ++_deviceLosses <= MaxDeviceLosses)
+            ReleaseGpuResources();
+            bool transient = allowDeviceRetry && ex is VkDeviceLostException && ++_deviceLosses <= MaxDeviceLosses;
+            Console.Error.WriteLine($"OCR_GPU_FALLBACK backend={(_metal ? "metal" : "vulkan")} mode={(transient ? "transient" : "permanent")} error={ex.GetType().Name}");
+            Console.Error.WriteLine($"SimdPaddleOCR: {(_metal ? "Metal" : "Vulkan")} failed ({ex.GetType().Name}: {ex.Message}), falling back to CPU");
+            _lostCpu?.Dispose();
+            _lostCpu = null;
+            if (transient)
             {
-                try { _vkBuffers?.Dispose(); } catch { /* lost device */ }
-                _vkBuffers = null;
-                _lostCpu?.Dispose();
                 _lostCpu = cpu;
                 return cpu;
             }
@@ -763,17 +842,29 @@ internal sealed class GpuOcrSession : IOcrSession, IBatchedCtcSession
         return _cpu;
     }
 
+    private void ReleaseGpuResources()
+    {
+        foreach (var (_, e) in _execs)
+            try { e.Dispose(); } catch { /* device may be lost */ }
+        _execs.Clear();
+        try { _runner?.Dispose(); } catch { /* device may be lost */ }
+        try { _mtlRunner?.Dispose(); } catch { /* device may be lost */ }
+        try { _mtlArena?.Dispose(); } catch { /* device may be lost */ }
+        _mtlRunner = null;
+        _mtlArena = null;
+        _lastFull = null;
+        _stagedFull = null;
+        _stagedCpu = null;
+        _runner = null;
+        try { _vkBuffers?.Dispose(); } catch { /* device may be lost */ }
+        _vkBuffers = null;
+    }
+
     public void Dispose()
     {
         if (_disposed) return;
         _disposed = true;
-        foreach (var (_, e) in _execs)
-            try { e.Dispose(); } catch { /* device may be lost */ }
-        _execs.Clear();
-        try { _vkBuffers?.Dispose(); } catch { /* device may be lost */ }
-        try { _runner?.Dispose(); } catch { /* device may be lost */ }
-        try { _mtlRunner?.Dispose(); } catch { /* device may be lost */ }
-        try { _mtlArena?.Dispose(); } catch { /* device may be lost */ }
+        ReleaseGpuResources();
         _cpu?.Dispose();
         _lostCpu?.Dispose();
     }

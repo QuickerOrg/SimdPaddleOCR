@@ -21,6 +21,7 @@ public sealed class PaddleOcrRecognizer : IDisposable
     private readonly List<IOcrSession> _sessions = [];
     private readonly CtcFilterState? _defaultFilter;
     private readonly ConditionalWeakTable<PaddleOcrCharacterFilter, FilterBox> _filters = new();
+    private readonly IdleSessionPool<IOcrSession>? _idleSessions;
     private readonly object _poolLock = new();
     // Cleared the first time a GPU session reports it has fallen back to CPU
     // (emission/compile failure for this model). PaddleOcrAll reads it to stop
@@ -75,6 +76,7 @@ public sealed class PaddleOcrRecognizer : IDisposable
         {
             _options = options ?? new PaddleOcrRecognizerOptions();
             if (_options.MaxPooledSessions < 0) throw new ArgumentOutOfRangeException(nameof(options));
+            _idleSessions = IdleSessionPolicy.Create(_options.MaxPooledSessions, _options.SessionPool);
             // Not a public knob: leftover cores after LineWorkerCount, cap 4.
             // Standalone Recognizer (intraOpThreads 0) assumes one in-flight
             // session. CLS stays intra-op 1; the graph is too small to shard.
@@ -109,6 +111,7 @@ public sealed class PaddleOcrRecognizer : IDisposable
         }
         catch
         {
+            _idleSessions?.Dispose();
             _compiled?.Dispose();
             if (ownsModel) _model.Dispose();
             throw;
@@ -271,6 +274,7 @@ public sealed class PaddleOcrRecognizer : IDisposable
     // already paid for it.
     private IOcrSession? TryTakeBestFit(int volume)
     {
+        if (_idleSessions is not null) return _idleSessions.Take(volume);
         lock (_poolLock)
         {
             int count = _sessions.Count;
@@ -471,6 +475,12 @@ public sealed class PaddleOcrRecognizer : IDisposable
             float[] scores = PooledArrays.Rent<float>(totalRows);
             try
             {
+#if NET10_0_OR_GREATER
+                bool compactGpu = restricted is null && Experimental.GpuCompactHead.Enabled && session is OnnxSharp.GpuOcrSession;
+#else
+                const bool compactGpu = false;
+#endif
+                int outputInner = compactGpu ? 6 : head.Inner;
                 // Batches of units arrive while later ones still run on the
                 // GPU; each batch's activations are back to back, so one
                 // ArgMax call covers it (same per-row kernel as a per-unit call).
@@ -478,16 +488,29 @@ public sealed class PaddleOcrRecognizer : IDisposable
                 {
                     int r0 = rowStart[first], r1 = rowStart[first + count];
                     for (int u = first; u < first + count; u++)
-                        if (offsets[u] != rowStart[u] * head.Inner)
+                        if (offsets[u] != rowStart[u] * outputInner)
                             throw new InvalidOperationException("REC activations are not contiguous.");
                     if (restricted is not null)
                         restricted.ArgMaxUnits(acts.AsSpan(r0 * head.Inner, (r1 - r0) * head.Inner),
                             batches.AsSpan(first, count), rows.AsSpan(first, count),
                             indices.AsSpan(r0, r1 - r0), scores.AsSpan(r0, r1 - r0), intraOpThreads);
-                    else if (!head.Projection.ArgMaxUnits(acts.AsSpan(r0 * head.Inner, (r1 - r0) * head.Inner),
+                    else
+#if NET10_0_OR_GREATER
+                    if (compactGpu)
+                    {
+                        Experimental.GpuCompactHead.Unpack(acts.AsSpan(r0 * 6, (r1 - r0) * 6),
+                            indices.AsSpan(r0, r1 - r0), scores.AsSpan(r0, r1 - r0));
+                    }
+                    else
+#endif
+                    {
+                        long projectionStarted = profile ? PipelineProfiler.Now() : 0;
+                        bool projected = Experimental.CpuSeededCtcHead.ArgMaxUnits(head.Projection, acts.AsSpan(r0 * head.Inner, (r1 - r0) * head.Inner),
                             batches.AsSpan(first, count), rows.AsSpan(first, count),
-                            indices.AsSpan(r0, r1 - r0), scores.AsSpan(r0, r1 - r0), intraOpThreads))
-                        return false;
+                            indices.AsSpan(r0, r1 - r0), scores.AsSpan(r0, r1 - r0), intraOpThreads);
+                        if (profile) PipelineProfiler.Add(PipelineProfiler.RecProjection, projectionStarted);
+                        if (!projected) return false;
+                    }
                     for (int u = first; u < first + count; u++)
                     {
                         int T = rows[u];
@@ -502,7 +525,11 @@ public sealed class PaddleOcrRecognizer : IDisposable
                 }
                 // false: GPU fell back or ArgMax declined — the caller's
                 // per-unit path rewrites every result
+#if NET10_0_OR_GREATER
+                bool ok = compactGpu ? ((OnnxSharp.GpuOcrSession)session).TryRunManyCompact(Ready) : batched.TryRunManyUntilCtcProjection(Ready);
+#else
                 bool ok = batched.TryRunManyUntilCtcProjection(Ready);
+#endif
                 if (profile) PipelineProfiler.Add(PipelineProfiler.RecGraph, started);
                 return ok;
             }
@@ -538,6 +565,11 @@ public sealed class PaddleOcrRecognizer : IDisposable
     /// </summary>
     private CtcDecodeInput RunCtcGraph(IOcrSession session, ReadOnlySpan<float> input, CtcFilterState? filter)
     {
+#if NET10_0_OR_GREATER
+        if (filter is null && Experimental.GpuCompactHead.Enabled && session is OnnxSharp.GpuOcrSession gpu
+            && gpu.TryRunCompactCtc(input, out var compactIndices, out var compactScores, out int compactCount))
+            return CtcDecodeInput.Compact(compactIndices, compactScores, compactCount);
+#endif
         if (session.TryRunUntilCtcProjection(input, out CtcProjectionOperands ops))
         {
             int rowCount = ops.RowCount;
@@ -553,9 +585,13 @@ public sealed class PaddleOcrRecognizer : IDisposable
                     session.NoteProfile("MatMul", matMulStarted);
                 return CtcDecodeInput.Compact(indices, scores, rowCount);
             }
-            if (ops.Projection.IsFused && ops.Activations.Length == rowCount * ops.Inner
-                && ops.Projection.ArgMax(ops.Activations, ops.Batch, ops.Rows,
-                indices.AsSpan(0, rowCount), scores.AsSpan(0, rowCount), session.IntraOpThreads))
+            bool profileProjection = PipelineProfiler.Enabled;
+            long projectionStarted = profileProjection ? PipelineProfiler.Now() : 0;
+            bool projected = ops.Projection.IsFused && ops.Activations.Length == rowCount * ops.Inner
+                && Experimental.CpuSeededCtcHead.ArgMax(ops.Projection, ops.Activations, ops.Batch, ops.Rows,
+                    indices.AsSpan(0, rowCount), scores.AsSpan(0, rowCount), session.IntraOpThreads);
+            if (profileProjection) PipelineProfiler.Add(PipelineProfiler.RecProjection, projectionStarted);
+            if (projected)
             {
                 if (matMulStarted != 0)
                     session.NoteProfile("MatMul", matMulStarted);
@@ -571,6 +607,7 @@ public sealed class PaddleOcrRecognizer : IDisposable
 
     private void ReturnSession(IOcrSession session)
     {
+        if (_idleSessions is not null) { _idleSessions.Return(session); return; }
         lock (_poolLock)
         {
             if (_disposed || _sessions.Count >= _options.MaxPooledSessions)
@@ -771,6 +808,7 @@ public sealed class PaddleOcrRecognizer : IDisposable
         }
         foreach (IOcrSession session in draining)
             session.Dispose();
+        _idleSessions?.Dispose();
         _compiled.Dispose();
         if (_ownsModel) _model.Dispose();
     }

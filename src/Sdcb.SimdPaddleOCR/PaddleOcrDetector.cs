@@ -16,6 +16,7 @@ public sealed class PaddleOcrDetector : IDisposable
     private readonly int _intraOpThreads;
     private readonly CompiledModel _compiled;
     private readonly ConcurrentBag<IOcrSession> _sessions = [];
+    private readonly IdleSessionPool<IOcrSession>? _idleSessions;
     private readonly ConcurrentBag<DbPostprocess.Workspace> _postprocess = [];
     private readonly int _postprocessPixels;
     private readonly bool _ownsModel;
@@ -42,6 +43,7 @@ public sealed class PaddleOcrDetector : IDisposable
             _options = ResolveOptions(model, options);
             if (_options.MaxSessionCacheEntries < 0) throw new ArgumentOutOfRangeException(nameof(options));
             if (_options.MaxPooledSessions < 0) throw new ArgumentOutOfRangeException(nameof(options));
+            _idleSessions = IdleSessionPolicy.Create(_options.MaxPooledSessions, _options.SessionPool);
             _intraOpThreads = MathCompat.Clamp(intraOpThreads, 1, 16);
             // One shape-agnostic compiled model; pooled sessions are reshaped per image.
             _compiled = new CompiledModel(_model, _intraOpThreads, releaseInput: true);
@@ -56,6 +58,7 @@ public sealed class PaddleOcrDetector : IDisposable
         }
         catch
         {
+            _idleSessions?.Dispose();
             if (ownsModel) _model.Dispose();
             throw;
         }
@@ -84,6 +87,7 @@ public sealed class PaddleOcrDetector : IDisposable
         {
             MaxSessionCacheEntries = source.MaxSessionCacheEntries,
             MaxPooledSessions = source.MaxPooledSessions,
+            SessionPool = source.SessionPool,
             LimitSideLength = source.LimitSideLength,
             MaxCandidates = source.MaxCandidates,
             UseDilation = source.UseDilation,
@@ -149,14 +153,31 @@ public sealed class PaddleOcrDetector : IDisposable
             {
                 long started = s_profileEnabled ? Stopwatch.GetTimestamp() : 0;
                 long pipelineStarted = pipelineProfile ? PipelineProfiler.Now() : 0;
-                PPOCRPreprocess.Det(source, sourceWidth, sourceHeight, sourceStride,
-                    size.Width, size.Height, inputSpan, _intraOpThreads,
-                    session.InputIsNhwc, format);
-                if (s_profileEnabled) AddProfile(0, started);
-                if (pipelineProfile) PipelineProfiler.Add(PipelineProfiler.DetPreprocess, pipelineStarted);
-                started = s_profileEnabled ? Stopwatch.GetTimestamp() : 0;
-                pipelineStarted = pipelineProfile ? PipelineProfiler.Now() : 0;
-                ReadOnlySpan<float> probabilities = session.RunInternal(inputSpan);
+                ReadOnlySpan<float> probabilities = default;
+                bool fused = false;
+#if NET10_0_OR_GREATER
+                if (_options.Backend == OcrBackend.Vulkan && Experimental.GpuExactDetResize.FusedEnabled &&
+                    session is GpuOcrSession gpu && session.GpuAlive)
+                    fused = gpu.TryRunPreparedDet(source, sourceWidth, sourceHeight, sourceStride,
+                        size.Width, size.Height, format, out probabilities);
+#endif
+                if (!fused)
+                {
+                    bool prepared = false;
+#if NET10_0_OR_GREATER
+                    if (session.GpuAlive && _options.Backend == OcrBackend.Vulkan && Experimental.GpuExactDetResize.Enabled)
+                        prepared = PPOCRPreprocess.TryGpuDet(source, sourceWidth, sourceHeight, sourceStride,
+                            size.Width, size.Height, inputSpan, session.InputIsNhwc, format);
+#endif
+                    if (!prepared) PPOCRPreprocess.Det(source, sourceWidth, sourceHeight, sourceStride,
+                        size.Width, size.Height, inputSpan, _intraOpThreads,
+                        session.InputIsNhwc, format);
+                    if (s_profileEnabled) AddProfile(0, started);
+                    if (pipelineProfile) PipelineProfiler.Add(PipelineProfiler.DetPreprocess, pipelineStarted);
+                    started = s_profileEnabled ? Stopwatch.GetTimestamp() : 0;
+                    pipelineStarted = pipelineProfile ? PipelineProfiler.Now() : 0;
+                    probabilities = session.RunInternal(inputSpan);
+                }
                 if (s_profileEnabled) AddProfile(1, started);
                 if (pipelineProfile) PipelineProfiler.Add(PipelineProfiler.DetGraph, pipelineStarted);
                 started = s_profileEnabled ? Stopwatch.GetTimestamp() : 0;
@@ -189,6 +210,8 @@ public sealed class PaddleOcrDetector : IDisposable
     private IOcrSession RentSession()
     {
         if (_disposed) throw new ObjectDisposedException(nameof(PaddleOcrDetector));
+        if (_idleSessions is not null)
+            return _idleSessions.Take() ?? OnnxSharp.OcrSessionFactory.Create(_compiled, _options.Backend);
         if (_sessions.TryTake(out IOcrSession? session))
         {
             Interlocked.Decrement(ref _pooledCount);
@@ -199,6 +222,7 @@ public sealed class PaddleOcrDetector : IDisposable
 
     private void ReturnSession(IOcrSession session)
     {
+        if (_idleSessions is not null) { _idleSessions.Return(session); return; }
         if (_disposed)
         {
             session.Dispose();
@@ -255,6 +279,7 @@ public sealed class PaddleOcrDetector : IDisposable
     {
         if (_disposed) return;
         _disposed = true;
+        _idleSessions?.Dispose();
         while (_sessions.TryTake(out IOcrSession? session))
             session.Dispose();
         _compiled.Dispose();
